@@ -57,7 +57,7 @@ describe("thinking segment reconciliation", () => {
       const original = assembler.blocks[0];
       (msg.content as ContentBlock[]).push(nextMove === "text_start"
         ? { type: "text", text: "点击发送。" }
-        : { type: "toolCall", id: "click-send", name: "computer_act", arguments: { action: "click" } });
+        : { type: "toolCall", id: "click-send", name: "bash", arguments: { action: "click" } });
       assembler.applyEvent(update(msg, nextMove, 1));
       thought.thinking += " Verify its enabled state.";
       assembler.applyEvent(update(msg, "thinking_delta", 0, " Verify its enabled state."));

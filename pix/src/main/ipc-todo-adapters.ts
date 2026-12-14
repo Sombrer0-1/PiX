@@ -16,7 +16,7 @@ import { isTodoCommand, type TodoCommand, type TodoSnapshot } from "@earendil-wo
 import type { TodoController } from "@earendil-works/pix-runtime/todo/todo-controller.js";
 import type { TodoEvent } from "@earendil-works/pix-runtime/shared/todo-types";
 
-// 结构守卫已在 todo-types（叶子模块）导出，这里 re-export 保持与 plan/workflow
+// 结构守卫已在 todo-types（叶子模块）导出，这里 re-export 保持与 plan
 // 适配器“isXxxCommand 就近可得”的导入习惯。
 export { isTodoCommand };
 

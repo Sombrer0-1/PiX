@@ -85,25 +85,11 @@ const projectStoreMock = vi.hoisted(() => ({
   state: {
     currentProject: { value: null },
     currentSession: { value: null },
-    currentTeamSession: { value: null },
     listSessions: vi.fn().mockResolvedValue(undefined),
     syncCurrentSession: vi.fn(),
-    listTeamLeaderSessions: vi.fn().mockResolvedValue(undefined),
-    syncCurrentTeamSession: vi.fn(),
   },
 }));
 
-const teamStoreMock = vi.hoisted(() => ({
-  state: {
-    teamMode: { value: false },
-    isTeamActive: { value: false },
-    isLoading: { value: false },
-    pendingProtocolCount: { value: 0 },
-    teamName: { value: null },
-    lastError: { value: null },
-    toggleTeamMode: vi.fn().mockResolvedValue(true),
-  },
-}));
 
 const settingsStoreMock = vi.hoisted(() => ({
   state: {
@@ -148,25 +134,11 @@ vi.mock("../stores/project-store", () => ({
   useProjectStore: () => ({
     currentProject: projectStoreMock.state.currentProject.value,
     currentSession: projectStoreMock.state.currentSession.value,
-    currentTeamSession: projectStoreMock.state.currentTeamSession.value,
     listSessions: projectStoreMock.state.listSessions,
     syncCurrentSession: projectStoreMock.state.syncCurrentSession,
-    listTeamLeaderSessions: projectStoreMock.state.listTeamLeaderSessions,
-    syncCurrentTeamSession: projectStoreMock.state.syncCurrentTeamSession,
   }),
 }));
 
-vi.mock("../stores/team-store", () => ({
-  useTeamStore: () => ({
-    teamMode: teamStoreMock.state.teamMode.value,
-    isTeamActive: teamStoreMock.state.isTeamActive.value,
-    isLoading: teamStoreMock.state.isLoading.value,
-    pendingProtocolCount: teamStoreMock.state.pendingProtocolCount.value,
-    teamName: teamStoreMock.state.teamName.value,
-    lastError: teamStoreMock.state.lastError.value,
-    toggleTeamMode: teamStoreMock.state.toggleTeamMode,
-  }),
-}));
 
 vi.mock("../stores/settings-store", () => ({
   useSettingsStore: () => ({
@@ -314,7 +286,6 @@ function mountPanel(): ReturnType<typeof mount> {
         ThinkingSelector: true,
         ClarificationCard: true,
         ClarificationChip: true,
-        TeamDashboard: true,
         WorkerStatusBar: true,
       },
     },
@@ -336,7 +307,6 @@ beforeEach(() => {
   rpcMock.state.executionEnvironment.value = null;
   sessionMock.state.displayBlocks.value = [];
   sessionMock.state.lastRetryableError.value = null;
-  teamStoreMock.state.teamMode.value = false;
   projectStoreMock.state.currentProject.value = null;
   installPixApiMock();
 });
@@ -421,7 +391,7 @@ describe("real mount", () => {
     // Regression (R3): the TodoCard is v-if'ed on hasVisibleContent (initially
     // false) and must not own the todo subscription - a card-owned subscription
     // never attaches, the first todo_state is lost and the card never appears.
-    // CenterPanel owns the subscription (plan/workflow mirror pattern).
+    // CenterPanel owns the subscription (plan mirror pattern).
     const w = await mountAndFlush();
     const todoStore = useTodoStore();
 

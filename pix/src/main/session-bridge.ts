@@ -2551,7 +2551,6 @@ export class SessionBridge {
 			await this._bindExtensions();
 			this._auxiliaryUsage = this._generation?.auxiliaryUsage ?? createEmptyAuxiliaryUsage();
 			this._eyeUsage = createEmptyAuxiliaryUsage();
-			this._rebuildAuxiliaryUsageFromHistory(session);
 			if (this._generation) {
 				await this._generation.initialize({ taskLinkHydration: this._planTaskLinkHydration });
 				this._planTaskLinkHydration = "session_reopen";
@@ -2581,16 +2580,6 @@ export class SessionBridge {
 		}
 		this._validSoloSessionRecorded = true;
 		this._productEventCollector?.recordValidSoloSession();
-	}
-
-	/**
-	 * Rebuild subagent usage for a resumed parent session by scanning persisted
-	 * agent tool result messages. Only messages that pass the shared type guard
-	 * are aggregated; live terminal tasks keep reporting through the runner.
-	 * Both write the same generation-bound accumulator.
-	 */
-	private _rebuildAuxiliaryUsageFromHistory(_session: AgentSession): void {
-		// Lite build: no subagent usage to rebuild.
 	}
 
 	private async _closeCurrentSession(
@@ -2715,7 +2704,7 @@ export class SessionBridge {
 	 * (I1/I2), unsubscribe the FORWARDING subscription (background events must
 	 * never reach _eventListeners, H6), clear the renderer input card with a
 	 * "session_backgrounded" dismissal WITHOUT settling the bridge queue,
-	 * keep plan/session/MCP/workflow/foreground groups alive, attach the D5
+	 * keep plan/session/MCP/foreground groups alive, attach the D5
 	 * state-tracking subscription, broadcast, and enforce the running cap.
 	 * Synchronous end to end so no background event can slip between the
 	 * subscription swaps.
