@@ -10,7 +10,6 @@ import { homedir } from "os";
 import { join } from "path";
 import type {
   GuiSettings,
-  ProjectEnvironment,
   ProjectInfo,
 } from "../shared/types.js";
 
@@ -43,11 +42,11 @@ function defaultConfigDir(): string {
 }
 
 /**
- * Migrate a single persisted recent-project entry to the schemaVersion=2 shape.
+ * Migrate a single persisted recent-project entry to the local-only shape.
  *
- * Old entries (no physicalPath/environment) become Windows projects with
- * physicalPath = path. Entries that already carry a WSL environment keep their
- * logical path; malformed records are dropped.
+ * Missing or WSL environments become `{ kind: "windows" }` keyed by
+ * physicalPath (or path when physicalPath was never stored). Malformed
+ * records are dropped. The lite host cannot open a WSL distro.
  */
 function migrateProjectInfo(entry: unknown): ProjectInfo | null {
   if (!entry || typeof entry !== "object") return null;
@@ -61,14 +60,14 @@ function migrateProjectInfo(entry: unknown): ProjectInfo | null {
     return null;
   }
   const physicalPath = typeof r.physicalPath === "string" ? r.physicalPath : r.path;
-
-  let environment: ProjectEnvironment;
-  const env = r.environment as { kind?: unknown; distro?: unknown } | undefined;
-  environment = { kind: "windows" };
-
-  // For Windows, path === physicalPath (no separate logical namespace).
-  const path = environment.kind === "windows" ? physicalPath : r.path;
-  return { path, physicalPath, name: r.name, environment, lastOpened: r.lastOpened, sessionCount: r.sessionCount };
+  return {
+    path: physicalPath,
+    physicalPath,
+    name: r.name,
+    environment: { kind: "windows" },
+    lastOpened: r.lastOpened,
+    sessionCount: r.sessionCount,
+  };
 }
 
 class JsonSettingsBackend {

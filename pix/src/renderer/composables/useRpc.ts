@@ -100,6 +100,10 @@ export function createRpcClient(transport: RpcTransport, label: string) {
   const executionEnvironment = ref<ExecutionEnvironmentInfo | null>(null);
   let eventUnsubscribers: Array<() => void> = [];
   let statsRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Monotonic id so a slow get_state cannot overwrite a newer snapshot.
+   *  A refresh started while the turn was still running used to land after
+   *  agent_end and put the composer back into "AI 正在运行". */
+  let stateFetchGen = 0;
   /** Last time a stats refresh actually ran (leading + trailing). Negative
    *  infinity so the first schedule after attach always leading-fires. */
   let lastStatsRefreshAt = Number.NEGATIVE_INFINITY;
@@ -114,8 +118,10 @@ export function createRpcClient(transport: RpcTransport, label: string) {
   }
 
   async function refreshState(): Promise<void> {
+    const gen = ++stateFetchGen;
     try {
       const result = await transport.sendCommand<RpcSessionState>({ type: "get_state" });
+      if (gen !== stateFetchGen) return;
       if (result.success && result.data) sessionState.value = result.data;
     } catch (err) {
       console.error(`[${label}] Failed to get state:`, err);
@@ -302,6 +308,17 @@ export function createRpcClient(transport: RpcTransport, label: string) {
       console.error(`[${label}] Async command ${command.type} failed:`, message);
       lastError.value = message;
       throw new Error(message);
+    }
+    // prompt/steer/follow_up/abort resolve only after the bridge finishes the
+    // command. Resync here so a missed agent_end cannot leave isStreaming set.
+    if (
+      command.type === "prompt" ||
+      command.type === "steer" ||
+      command.type === "follow_up" ||
+      command.type === "abort" ||
+      command.type === "abort_retry"
+    ) {
+      await refreshState();
     }
   }
 
@@ -571,12 +588,9 @@ export function createRpcClient(transport: RpcTransport, label: string) {
     isStreaming: computed(() => sessionState.value?.isStreaming ?? false),
     stopRequested: computed(() => stopRequested.value),
     executionEnvironment: computed(() => executionEnvironment.value),
-    // Connected once the session status is running.
-    isConnected: computed(() => {
-      if (piStatus.value !== "running") return false;
-      const env = executionEnvironment.value;
-      return env?.kind !== "wsl" || env.ready !== false;
-    }),
+    // Connected once the session process is running. WSL readiness was removed
+    // with the desktop shell; a local session has no extra gate.
+    isConnected: computed(() => piStatus.value === "running"),
     getBackgroundTasks: transport.getBackgroundTasks,
     stopBackgroundTask: transport.stopBackgroundTask,
     mcpGetServers: transport.mcpGetServers,

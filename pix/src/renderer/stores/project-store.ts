@@ -18,7 +18,6 @@ function api(): PixApi {
     console.error("[project-store] pixApi is not available");
     return {
       selectProject: async () => null,
-      selectPiPath: async () => null,
       selectSessionFile: async () => null,
       selectChatFiles: async () => [],
       getPathForFile: () => "",

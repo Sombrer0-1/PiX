@@ -531,7 +531,6 @@ async function loadSettings(): Promise<void> {
   loading.value = false;
 }
 async function loadPiSettings(): Promise<void> {
-  if (!rpc.isConnected.value) return;
   try {
     const s = await rpc.getPiSettings();
     if (!s) throw new Error("读取 Agent 配置失败，请重试。");
@@ -549,14 +548,22 @@ async function loadPiSettings(): Promise<void> {
     authError.value = error instanceof Error ? error.message : String(error);
   }
 }
-onMounted(loadSettings);
+onMounted(async () => {
+  if (!rpc.isConnected.value) {
+    try {
+      await rpc.attachToRunningSession();
+    } catch (err) {
+      console.warn("[Settings] attach failed:", err);
+    }
+  }
+  await loadSettings();
+});
 watch(
   () => rpc.isConnected.value,
   async (connected) => {
-    if (!connected || loading.value || piReady.value) return;
-    const wasDirty = dirty.value;
+    if (!connected || loading.value || dirty.value) return;
     await loadPiSettings();
-    if (!wasDirty) baseline.value = formSnapshot.value;
+    baseline.value = formSnapshot.value;
   },
 );
 
@@ -568,7 +575,7 @@ watch(() => route.query.section, syncSectionFromRoute);
 watch(activeSection, async (section) => {
   await nextTick();
   if (settingsScroll.value) settingsScroll.value.scrollTop = 0;
-  if (section !== "auth" || !rpc.isConnected.value) return;
+  if (section !== "auth") return;
   try {
     const result = await rpc.getCustomProviders();
     if (result) customProviderNames.value = new Set(Object.keys(result.providers));
@@ -629,8 +636,8 @@ function optionalSpaceList(value: string): string[] | undefined {
 async function saveSettings(): Promise<void> {
   if (saving.value || loading.value) return;
   saveError.value = "";
-  if (piReady.value && piSnapshot.value !== piBaseline.value && !rpc.isConnected.value) {
-    saveError.value = "Agent 配置尚未保存，请恢复会话连接后重试。";
+  if (!piReady.value && piSnapshot.value !== piBaseline.value) {
+    saveError.value = "Agent 配置尚未读取，请稍后重试。";
     return;
   }
   if (
@@ -689,10 +696,14 @@ async function saveSettings(): Promise<void> {
       // 1.4.1: auto-background threshold; 0 = off.
       defaultAcp: defaultAcp.value === true ? true : undefined,
     });
-    if (rpc.isConnected.value && piReady.value) {
+    if (piReady.value) {
       await rpc.setPiSettings(setters.map(([key, value]) => ({ key, value })));
       piBaseline.value = submittedPi;
-      await Promise.all([rpc.refreshState(), rpc.refreshModels(), rpc.refreshCommands()]);
+      if (rpc.isConnected.value) {
+        await Promise.all([rpc.refreshState(), rpc.refreshModels(), rpc.refreshCommands()]);
+      } else {
+        await rpc.refreshModels();
+      }
     }
     baseline.value = submittedForm;
     saved.value = !dirty.value;
@@ -822,8 +833,8 @@ async function downloadAndInstall(): Promise<void> {
           <v-alert v-if="loadError" type="error" density="compact" class="mb-4"
             >{{ loadError }}<button class="inline-retry" @click="loadSettings">重试</button></v-alert
           >
-          <div v-if="!loading && (!rpc.isConnected.value || !piReady)" class="connection-notice" role="status">
-            {{ rpc.isConnected.value ? "Agent 配置尚未读取。" : "会话未连接，Agent 配置暂不可编辑。" }}
+          <div v-if="!loading && !piReady" class="connection-notice" role="status">
+            Agent 配置尚未读取。
           </div>
           <div :inert="loading || !guiReady" class="settings-panels">
             <section v-show="activeSection === 'general'" class="section-panel" aria-label="general">
@@ -845,7 +856,7 @@ async function downloadAndInstall(): Promise<void> {
                     item-title="title"
                     item-value="value"
                     hide-details
-                    :disabled="!piReady || !rpc.isConnected.value"
+                    :disabled="!piReady"
                   />
                 </SettingsRow>
                 <SettingsRow
@@ -860,7 +871,7 @@ async function downloadAndInstall(): Promise<void> {
                     density="compact"
                     label="目标验证提醒"
                     hide-details
-                    :disabled="!piReady || !rpc.isConnected.value"
+                    :disabled="!piReady"
                   />
                 </SettingsRow>
               </SettingsGroup>
@@ -895,7 +906,7 @@ async function downloadAndInstall(): Promise<void> {
                     item-title="title"
                     item-value="value"
                     hide-details
-                    :disabled="!piReady || !rpc.isConnected.value"
+                    :disabled="!piReady"
                   />
                 </SettingsRow>
                 <SettingsRow
@@ -912,7 +923,7 @@ async function downloadAndInstall(): Promise<void> {
                     item-title="title"
                     item-value="value"
                     hide-details
-                    :disabled="!piReady || !rpc.isConnected.value"
+                    :disabled="!piReady"
                   />
                 </SettingsRow>
               </SettingsGroup>
@@ -929,7 +940,7 @@ async function downloadAndInstall(): Promise<void> {
                     density="compact"
                     label="自动压缩上下文"
                     hide-details
-                    :disabled="!piReady || !rpc.isConnected.value"
+                    :disabled="!piReady"
                   />
                 </SettingsRow>
                 <SettingsRow
@@ -955,7 +966,7 @@ async function downloadAndInstall(): Promise<void> {
                     density="compact"
                     label="安静启动"
                     hide-details
-                    :disabled="!piReady || !rpc.isConnected.value"
+                    :disabled="!piReady"
                   />
                 </SettingsRow>
               </SettingsGroup>
@@ -1016,7 +1027,7 @@ async function downloadAndInstall(): Promise<void> {
                     density="compact"
                     label="自动调整图片大小"
                     hide-details
-                    :disabled="!piReady || !rpc.isConnected.value"
+                    :disabled="!piReady"
                   />
                 </SettingsRow>
                 <SettingsRow
@@ -1031,7 +1042,7 @@ async function downloadAndInstall(): Promise<void> {
                     density="compact"
                     label="阻止图片"
                     hide-details
-                    :disabled="!piReady || !rpc.isConnected.value"
+                    :disabled="!piReady"
                   />
                 </SettingsRow>
               </SettingsGroup>
@@ -1086,7 +1097,7 @@ async function downloadAndInstall(): Promise<void> {
                     aria-label="Shell 路径"
                     density="compact"
                     hide-details="auto"
-                    :disabled="!piReady || !rpc.isConnected.value"
+                    :disabled="!piReady"
                     placeholder="自动检测"
                   />
                 </SettingsRow>
@@ -1102,7 +1113,7 @@ async function downloadAndInstall(): Promise<void> {
                     aria-label="Shell 命令前缀"
                     density="compact"
                     hide-details="auto"
-                    :disabled="!piReady || !rpc.isConnected.value"
+                    :disabled="!piReady"
                     placeholder="无"
                   />
                 </SettingsRow>
@@ -1113,7 +1124,7 @@ async function downloadAndInstall(): Promise<void> {
                     aria-label="npm 命令"
                     density="compact"
                     hide-details="auto"
-                    :disabled="!piReady || !rpc.isConnected.value"
+                    :disabled="!piReady"
                     placeholder="npm"
                   />
                 </SettingsRow>
@@ -1129,7 +1140,7 @@ async function downloadAndInstall(): Promise<void> {
                     density="compact"
                     type="number"
                     hide-details="auto"
-                    :disabled="!piReady || !rpc.isConnected.value"
+                    :disabled="!piReady"
                     min="0"
                   />
                 </SettingsRow>
@@ -1151,7 +1162,7 @@ async function downloadAndInstall(): Promise<void> {
                     aria-label="扩展路径"
                     density="compact"
                     hide-details="auto"
-                    :disabled="!piReady || !rpc.isConnected.value"
+                    :disabled="!piReady"
                   />
                 </SettingsRow>
                 <SettingsRow
@@ -1166,7 +1177,7 @@ async function downloadAndInstall(): Promise<void> {
                     aria-label="技能路径"
                     density="compact"
                     hide-details="auto"
-                    :disabled="!piReady || !rpc.isConnected.value"
+                    :disabled="!piReady"
                   />
                 </SettingsRow>
                 <SettingsRow
@@ -1181,7 +1192,7 @@ async function downloadAndInstall(): Promise<void> {
                     aria-label="提示模板路径"
                     density="compact"
                     hide-details="auto"
-                    :disabled="!piReady || !rpc.isConnected.value"
+                    :disabled="!piReady"
                   />
                 </SettingsRow>
                 <SettingsRow
@@ -1196,7 +1207,7 @@ async function downloadAndInstall(): Promise<void> {
                     aria-label="主题路径"
                     density="compact"
                     hide-details="auto"
-                    :disabled="!piReady || !rpc.isConnected.value"
+                    :disabled="!piReady"
                   />
                 </SettingsRow>
               </SettingsGroup>
@@ -1213,7 +1224,7 @@ async function downloadAndInstall(): Promise<void> {
                     density="compact"
                     label="启用技能命令"
                     hide-details
-                    :disabled="!piReady || !rpc.isConnected.value"
+                    :disabled="!piReady"
                   />
                 </SettingsRow>
                 <SettingsRow title="重新加载资源"
@@ -1246,7 +1257,7 @@ async function downloadAndInstall(): Promise<void> {
                     aria-label="启用的模型"
                     density="compact"
                     hide-details="auto"
-                    :disabled="!piReady || !rpc.isConnected.value"
+                    :disabled="!piReady"
                     placeholder="anthropic/*, openai/gpt-5*"
                   />
                 </SettingsRow>
@@ -1262,7 +1273,7 @@ async function downloadAndInstall(): Promise<void> {
                     item-title="title"
                     item-value="value"
                     hide-details
-                    :disabled="!piReady || !rpc.isConnected.value"
+                    :disabled="!piReady"
                   />
                 </SettingsRow>
                 <SettingsRow title="自动重试" control-id="setting-retryEnabled" description="自动重试失败的 API 请求。">
@@ -1273,7 +1284,7 @@ async function downloadAndInstall(): Promise<void> {
                     density="compact"
                     label="自动重试"
                     hide-details
-                    :disabled="!piReady || !rpc.isConnected.value"
+                    :disabled="!piReady"
                   />
                 </SettingsRow>
               </SettingsGroup>
@@ -1284,7 +1295,7 @@ async function downloadAndInstall(): Promise<void> {
               <h1 class="section-title">{{ sections.find((section) => section.key === "auth")?.label }}</h1>
               <p class="section-desc">{{ sections.find((section) => section.key === "auth")?.description }}</p>
               <v-alert v-if="authError" type="error" density="compact" class="mb-4">{{ authError }}</v-alert>
-              <div v-if="!rpc.isConnected.value" class="auth-notice"><p>请先启动会话再配置 API 密钥。</p></div>
+              <div v-if="!authStore.isLoaded" class="auth-notice"><p>模型提供商列表尚未读取。</p></div>
               <div v-else-if="authStore.providerCount === 0" class="auth-notice"><p>未检测到模型提供商。</p></div>
               <div v-else class="auth-list">
                 <v-card
@@ -1388,7 +1399,7 @@ async function downloadAndInstall(): Promise<void> {
                     density="compact"
                     type="number"
                     hide-details="auto"
-                    :disabled="!piReady || !rpc.isConnected.value"
+                    :disabled="!piReady"
                     min="3"
                     max="20"
                   />
@@ -1469,7 +1480,7 @@ async function downloadAndInstall(): Promise<void> {
           <span v-if="saveError">{{ saveError }}</span>
           <span v-else-if="saving">正在保存…</span>
           <span v-else-if="dirty || providersDirty">有未保存的修改</span>
-          <span v-else-if="saved">{{ rpc.isConnected.value && piReady ? "已保存" : "应用设置已保存" }}</span>
+          <span v-else-if="saved">{{ piReady ? "已保存" : "应用设置已保存" }}</span>
           <span v-else-if="activeSection === 'custom'">提供商配置单独保存</span>
           <span v-else-if="activeSection === 'auth'">密钥单独保存</span>
           <span v-else-if="activeSection === 'mcp'">编辑配置文件后刷新连接</span>

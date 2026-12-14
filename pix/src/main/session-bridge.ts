@@ -1,4 +1,5 @@
 import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeFileSync } from "fs";
+import { homedir } from "os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "path";
 import { lockSync } from "proper-lockfile";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
@@ -524,6 +525,9 @@ export class SessionBridge {
 	private _session: AgentSession | null = null;
 	private _sessionManager: SessionManager | null = null;
 	private _authStorage: AuthStorage | null = null;
+	/** Settings/auth reads used before a project session exists. */
+	private _offlineSettings: SettingsManager | null = null;
+	private _offlineRegistry: ModelRegistry | null = null;
 	private _mcpAdapter: McpAdapter | null = null;
 	/** Physical/host cwd: bootstrap (settings/resource/session), IO, hash key. */
 	private _physicalCwd = "";
@@ -1077,11 +1081,10 @@ export class SessionBridge {
 	getAuthStatus(): AuthStatusMap {
 		const status: AuthStatusMap = {};
 		try {
-			const session = this._getSession();
-			const allModels = session.modelRegistry.getAll();
-			const providers = new Set(allModels.map((m: Model<Api>) => m.provider));
+			const registry = this._modelRegistry();
+			const providers = new Set(registry.getAll().map((m: Model<Api>) => m.provider));
 			for (const provider of providers) {
-				const authStatus = session.modelRegistry.getProviderAuthStatus(provider);
+				const authStatus = registry.getProviderAuthStatus(provider);
 				status[provider] = {
 					provider,
 					configured: authStatus.configured,
@@ -1089,36 +1092,62 @@ export class SessionBridge {
 					label: authStatus.label,
 				};
 			}
-		} catch {
-			// Return empty status map if session not ready
+		} catch (err) {
+			console.error("[SessionBridge] Error reading auth status:", err);
 		}
 		return status;
 	}
 
 	setApiKey(provider: string, key: string): void {
-		if (!this._authStorage) {
-			throw new Error("Auth storage not initialized. Start a session first.");
-		}
 		if (this._readModelsProviderNames().has(provider)) {
 			throw new Error("该 provider 的凭证请在「自定义模型」分区管理");
 		}
-		this._authStorage.set(provider, { type: "api_key", key });
-		const session = this._getSession();
-		session.modelRegistry.refresh();
-		this._applyEnabledModelScope(session);
+		this._ensureAuthStorage().set(provider, { type: "api_key", key });
+		this._refreshAuthConsumers();
 	}
 
 	removeAuth(provider: string): void {
-		if (!this._authStorage) {
-			throw new Error("Auth storage not initialized. Start a session first.");
-		}
 		if (this._readModelsProviderNames().has(provider)) {
 			throw new Error("该 provider 的凭证请在「自定义模型」分区管理");
 		}
-		this._authStorage.remove(provider);
-		const session = this._getSession();
-		session.modelRegistry.refresh();
-		this._applyEnabledModelScope(session);
+		this._ensureAuthStorage().remove(provider);
+		this._refreshAuthConsumers();
+	}
+
+	/** Auth file used by the live session, or created on demand before one exists. */
+	private _ensureAuthStorage(): AuthStorage {
+		if (!this._authStorage) {
+			this._authStorage = AuthStorage.create();
+		}
+		return this._authStorage;
+	}
+
+	private _modelRegistry(): ModelRegistry {
+		if (this._session) return this._session.modelRegistry;
+		if (!this._offlineRegistry) {
+			this._offlineRegistry = ModelRegistry.create(this._ensureAuthStorage());
+		}
+		return this._offlineRegistry;
+	}
+
+	private _settingsManager(): SettingsManager {
+		if (this._session) return this._session.settingsManager;
+		if (!this._offlineSettings) {
+			this._offlineSettings = SettingsManager.create(homedir(), getAgentDir());
+		}
+		return this._offlineSettings;
+	}
+
+	private _refreshAuthConsumers(): void {
+		if (this._session) {
+			this._session.modelRegistry.refresh();
+			this._applyEnabledModelScope(this._session);
+			return;
+		}
+		// Drop the cached registry so the next read sees the new auth.json.
+		// Do not call ModelRegistry.refresh() here: it resets global API providers
+		// and would unregister the mock provider registered at process start.
+		this._offlineRegistry = null;
 	}
 
 	/**
@@ -1451,8 +1480,7 @@ export class SessionBridge {
 	// =========================================================================
 
 	getPiSettings(): Record<string, unknown> {
-		const sm = this._getSession().settingsManager;
-		return sm.getGlobalSettings() as unknown as Record<string, unknown>;
+		return this._settingsManager().getGlobalSettings() as unknown as Record<string, unknown>;
 	}
 
 	async setPiSetting(key: string, value: unknown): Promise<void> {
@@ -1460,7 +1488,7 @@ export class SessionBridge {
 	}
 
 	async setPiSettings(entries: PiSettingEntry[]): Promise<void> {
-		const session = this._getSession();
+		const session = this._session;
 		let reloadRuntime = false;
 		let refreshSystemPrompt = false;
 		let reapplyModelScope = false;
@@ -1470,6 +1498,11 @@ export class SessionBridge {
 			reloadRuntime ||= result.reloadRuntime === true;
 			refreshSystemPrompt ||= result.refreshSystemPrompt === true;
 			reapplyModelScope ||= result.reapplyModelScope === true;
+		}
+
+		if (!session) {
+			await this._settingsManager().flush();
+			return;
 		}
 
 		if (reloadRuntime) {
@@ -1485,16 +1518,22 @@ export class SessionBridge {
 	}
 
 	private _applyPiSetting(key: string, value: unknown): PiSettingApplyResult {
-		const sm = this._getSession().settingsManager;
-		const session = this._getSession();
+		const sm = this._settingsManager();
+		const session = this._session;
 
 		switch (key) {
 			case "defaultProvider": sm.setDefaultProvider(value as string); return {};
 			case "defaultModel": sm.setDefaultModel(value as string); return {};
 			case "defaultThinkingLevel": sm.setDefaultThinkingLevel(value as ThinkingLevel); return {};
 			case "transport": sm.setTransport(value as "auto" | "sse" | "websocket"); return {};
-			case "steeringMode": session.setSteeringMode(value as "all" | "one-at-a-time"); return {};
-			case "followUpMode": session.setFollowUpMode(value as "all" | "one-at-a-time"); return {};
+			case "steeringMode":
+				if (session) session.setSteeringMode(value as "all" | "one-at-a-time");
+				else sm.setSteeringMode(value as "all" | "one-at-a-time");
+				return {};
+			case "followUpMode":
+				if (session) session.setFollowUpMode(value as "all" | "one-at-a-time");
+				else sm.setFollowUpMode(value as "all" | "one-at-a-time");
+				return {};
 			case "theme": sm.setTheme(value as string); return {};
 			case "hideThinkingBlock": sm.setHideThinkingBlock(value as boolean); return {};
 			case "shellPath":
@@ -1596,7 +1635,8 @@ export class SessionBridge {
 	}
 
 	getBackgroundTasks(): Array<{ taskId: string; command: string; pid?: number; startedAt: number; status: string }> {
-		return this._getSession().backgroundTaskRegistry.getRunning().map((t) => ({
+		if (!this._session) return [];
+		return this._session.backgroundTaskRegistry.getRunning().map((t) => ({
 			taskId: t.taskId,
 			command: t.command,
 			pid: t.pid,
@@ -1637,20 +1677,31 @@ export class SessionBridge {
 	}
 
 	getAvailableModels(): ModelInfo[] {
-		const session = this._getSession();
-		const scopedModels = session.scopedModels;
-		const models = scopedModels.length > 0
-			? scopedModels.map((scoped) => scoped.model)
-			: session.modelRegistry.getAvailable();
-		return models.map((model: Model<Api>) => ({
-				provider: model.provider,
-				id: model.id,
-				contextWindow: model.contextWindow,
-				reasoning: model.reasoning,
-				thinkingLevels: getSupportedThinkingLevels(model) as ThinkingLevel[],
-				input: model.input,
-				thinkingLevelMap: model.thinkingLevelMap,
-			}));
+		if (this._session) {
+			const scopedModels = this._session.scopedModels;
+			const models = scopedModels.length > 0
+				? scopedModels.map((scoped) => scoped.model)
+				: this._session.modelRegistry.getAvailable();
+			return models.map((model) => this._toModelInfo(model));
+		}
+		try {
+			return this._modelRegistry().getAvailable().map((model) => this._toModelInfo(model));
+		} catch (err) {
+			console.error("[SessionBridge] Error listing models without a session:", err);
+			return [];
+		}
+	}
+
+	private _toModelInfo(model: Model<Api>): ModelInfo {
+		return {
+			provider: model.provider,
+			id: model.id,
+			contextWindow: model.contextWindow,
+			reasoning: model.reasoning,
+			thinkingLevels: getSupportedThinkingLevels(model) as ThinkingLevel[],
+			input: model.input,
+			thinkingLevelMap: model.thinkingLevelMap,
+		};
 	}
 
 	async getCommands(): Promise<RpcSlashCommand[]> {

@@ -32,7 +32,6 @@ import type { TodoCommand, TodoEvent, TodoSnapshot } from "@earendil-works/pix-r
 
 export interface PixApi {
   selectProject: () => Promise<string | null>;
-  selectPiPath: () => Promise<string | null>;
   selectSessionFile: () => Promise<string | null>;
   selectChatFiles: () => Promise<string[]>;
   getPathForFile: (file: File) => string;

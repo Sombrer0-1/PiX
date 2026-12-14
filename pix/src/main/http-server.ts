@@ -61,6 +61,23 @@ function readBody(req: IncomingMessage, maxBytes = 32 * 1024 * 1024): Promise<Bu
   });
 }
 
+/**
+ * If a session event cannot be JSON-encoded, still deliver its type. The
+ * composer clears "running" from agent_end; dropping that event leaves the
+ * stop button up after the reply is already visible.
+ */
+function encodeEvent(channel: string, args: unknown[]): string {
+  try {
+    return JSON.stringify({ channel, args });
+  } catch (err) {
+    console.warn("[http] event not fully serializable:", channel, err);
+    const first = args[0];
+    const type = first && typeof first === "object" && "type" in first ? (first as { type?: unknown }).type : undefined;
+    const fallback = typeof type === "string" ? [{ type }] : [];
+    return JSON.stringify({ channel, args: fallback });
+  }
+}
+
 function contentTypeFor(filePath: string): string {
   switch (extname(filePath).toLowerCase()) {
     case ".html":
@@ -238,7 +255,7 @@ export async function startHttpTransport(options: HttpTransportOptions): Promise
   });
 
   const removeSink = options.win.addEventSink((channel, args) => {
-    const message = JSON.stringify({ channel, args });
+    const message = encodeEvent(channel, args);
     for (const ws of sockets) {
       if (ws.readyState === ws.OPEN) {
         ws.send(message);

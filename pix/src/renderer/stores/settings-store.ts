@@ -16,7 +16,6 @@ function api(): PixApi {
     console.error("[settings-store] pixApi is not available; preload may have failed");
     return {
       selectProject: async () => null,
-      selectPiPath: async () => null,
       selectSessionFile: async () => null,
       selectChatFiles: async () => [],
       getPathForFile: () => "",
