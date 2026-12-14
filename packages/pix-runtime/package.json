@@ -32,8 +32,8 @@
 	"files": ["dist"],
 	"scripts": {
 		"clean": "shx rm -rf dist",
-		"build": "tsgo -p tsconfig.build.json && shx cp src/workflow/engine/package.json dist/workflow/engine/package.json",
-		"watch": "shx mkdir -p dist/workflow/engine && shx cp src/workflow/engine/package.json dist/workflow/engine/package.json && tsc -p tsconfig.build.json --watch"
+		"build": "tsgo -p tsconfig.build.json",
+		"watch": "tsc -p tsconfig.build.json --watch"
 	},
 	"dependencies": {
 		"@earendil-works/pi-agent-core": "0.78.0",

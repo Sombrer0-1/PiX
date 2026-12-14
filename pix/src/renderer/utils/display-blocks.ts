@@ -30,8 +30,6 @@ import { isInternalCustomMessageType } from "@earendil-works/pix-runtime/shared/
 // ============================================================================
 
 export interface DisplayBlockAssemblerOptions {
-  /** 团队 leader 会话的 note 解析(任务 transcript 传 false/缺省)。 */
-  teamLeader?: boolean;
   /** 外部提供的 blocks 数组(可为 Vue reactive 数组);缺省内部新建。组装器原地突变该数组。 */
   blocks?: DisplayBlock[];
 }
@@ -89,6 +87,8 @@ interface MessageDisplay {
 function isRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object";
 }
+
+
 
 /** Narrow the unknown assistantMessageEvent carried by message_update. */
 interface AssistantMessageEventLike {
@@ -199,49 +199,6 @@ function isLegacyInternalNotificationText(text: string): boolean {
   });
 }
 
-/**
- * Compact note for a steered <teammate-message>. Unreachable for closed
- * envelopes: `isLegacyInternalNotificationText` returns first and hides them.
- * Kept so a future non-envelope teammate payload can reuse the formatter.
- */
-function parseTeammateMessageNote(text: string): string | null {
-  const trimmed = text.trimStart();
-  if (!trimmed.startsWith("<teammate-message")) return null;
-  const match = trimmed.match(
-    /^<teammate-message\s+from="([^"]*)"(?:\s+role="([^"]*)")?[^>]*>\r?\n?([\s\S]*?)\r?\n?<\/teammate-message>\s*$/,
-  );
-  if (!match) return null;
-  const from = match[1] || "团队成员";
-  const role = match[2];
-  const body = (match[3] ?? "").trim();
-  const roleLabels: Record<string, string> = {
-    planner: "规划",
-    coder: "开发",
-    reviewer: "审查",
-    tester: "测试",
-    researcher: "调研",
-  };
-  const roleLabel = role ? roleLabels[role] ?? role : undefined;
-  const label = roleLabel && role !== from ? `${from}（${roleLabel}）` : from;
-  return `来自 ${label} 的成员汇报：\n${body}`;
-}
-
-/**
- * One-line summary of an <orchestrator-event> prompt. Unreachable for closed
- * envelopes: the legacy-root check hides them before this branch. Kept for a
- * future non-envelope wake payload.
- */
-function summarizeOrchestratorEvent(text: string): string {
-  const events = [...text.matchAll(/^EVENT: (\S+)/gm)].map((m) => m[1]);
-  if (events.length === 0) return "团队协调事件";
-  const workers = [...new Set([...text.matchAll(/^Worker: ([^\n(]+)/gm)].map((m) => m[1].trim()))];
-  const tasks = [...new Set([...text.matchAll(/^Task: "([^"]+)"/gm)].map((m) => m[1]))];
-  const parts = [`团队事件：${[...new Set(events)].join("、")}`];
-  if (workers.length > 0) parts.push(`成员：${workers.join("、")}`);
-  if (tasks.length > 0) parts.push(`任务：${tasks.slice(0, 2).join("；")}`);
-  return parts.join(" · ");
-}
-
 function parseEmbeddedFileBlocks(text: string): { text: string; attachments: ChatMessageAttachment[] } {
   const attachments: ChatMessageAttachment[] = [];
   const stripped = text.replace(/<file name="([^"]*)">\r?\n?([\s\S]*?)\r?\n?<\/file>\r?\n?/g, (_match, path, content) => {
@@ -341,7 +298,6 @@ export function remainingSeconds(timestamp: number, delayMs: number, now: number
 }
 
 export function createDisplayBlockAssembler(options: DisplayBlockAssemblerOptions = {}): DisplayBlockAssembler {
-  const renderTeamLeaderNotes = options.teamLeader === true;
   const blocks = options.blocks ?? [];
 
   let currentAgentBlockId: string | null = null;
@@ -579,34 +535,7 @@ export function createDisplayBlockAssembler(options: DisplayBlockAssemblerOption
     if ((msg.role === "user" || msg.role === "custom") && isLegacyInternalNotificationText(rawText)) {
       return false;
     }
-    if (msg.role === "user") {
-      // Older sessions stored team/runtime signals as ordinary user messages.
-      // They are compatibility payloads, not user-authored chat, so do not
-      // resurrect them as bubbles or notes after a reload.
-      // Unreachable for closed <orchestrator-event> envelopes (legacy hide
-      // above). Left so a non-closed wake payload can still render a note.
-      if (renderTeamLeaderNotes && rawText.startsWith("<orchestrator-event>")) {
-        pushBlock({
-          id: nextBlockId(),
-          type: "note",
-          text: summarizeOrchestratorEvent(rawText),
-          timestamp: messageTimestamp(msg),
-        });
-        if (showLiveThinking) showThinkingBlock(messageTimestamp(msg));
-        return false;
-      }
-      // Steered worker report: render as a styled note, not a fake "user" bubble.
-      const teammateNote = renderTeamLeaderNotes ? parseTeammateMessageNote(rawText) : null;
-      if (teammateNote) {
-        pushBlock({
-          id: nextBlockId(),
-          type: "note",
-          text: teammateNote,
-          timestamp: messageTimestamp(msg),
-        });
-        return false;
-      }
-    }
+    // user messages fall through to extractMessageDisplay below
 
     const display = extractMessageDisplay(msg);
     if (msg.role === "custom" && display.noteKind && display.noteKind !== "user_command") {
@@ -1259,24 +1188,8 @@ export function createDisplayBlockAssembler(options: DisplayBlockAssemblerOption
         };
         const tool = toolsById.get(tr.toolCallId);
         if (tool) {
-          // The `agent` / `workflow` / `ralph` / `edit` / `write` /
-          // `computer_observe` / `computer_act` tools keep the full
-          // { content, details } result shape on replay so their rich
-          // renderers (SubagentToolView / WorkflowRunPanel / tool-details
-          // diff rows / ComputerToolDetails) can draw from the persisted
-          // details (edit/write 的 details.diff / firstChangedLine 留作后续增强，
-          // 本期渲染不依赖; computer 的 details 只有元数据、不含 base64，
-          // 见 shared/computer-use-types.ts 的 ComputerToolDetails);
-          // other tools keep the legacy content-only shape to avoid replay
-          // bloat.
-          const keepsDetails =
-            tr.toolName === "agent" ||
-            tr.toolName === "workflow" ||
-            tr.toolName === "ralph" ||
-            tr.toolName === "edit" ||
-            tr.toolName === "write" ||
-            tr.toolName === "computer_observe" ||
-            tr.toolName === "computer_act";
+          // edit/write keep details for diff-oriented replay; other tools stay content-only.
+          const keepsDetails = tr.toolName === "edit" || tr.toolName === "write";
           tool.result = keepsDetails ? { content: tr.content, details: tr.details } : tr.content;
           tool.isError = tr.isError;
           if (!tool.toolName && tr.toolName) tool.toolName = tr.toolName;

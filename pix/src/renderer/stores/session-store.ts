@@ -14,14 +14,14 @@
  */
 
 import { defineStore } from "pinia";
-import { ref } from "vue";
+import { ref, triggerRef } from "vue";
 import type { AgentMessage, AgentSessionEvent } from "@/types/rpc";
 import type { DisplayBlock } from "@/types/session";
 import { createDisplayBlockAssembler } from "@/utils/display-blocks";
 
 const MAX_DISPLAY_BLOCKS = 20000;
 
-export function createSessionStore(id: string, options: { teamLeader?: boolean } = {}) {
+export function createSessionStore(id: string) {
   return defineStore(id, () => {
     const displayBlocks = ref<DisplayBlock[]>([]);
     const isStreaming = ref(false);
@@ -32,12 +32,17 @@ export function createSessionStore(id: string, options: { teamLeader?: boolean }
     const lastRetryableError = ref<{ blockId: string } | null>(null);
 
     const assembler = createDisplayBlockAssembler({
-      teamLeader: options.teamLeader === true,
       blocks: displayBlocks.value,
     });
 
     function syncLastRetryableError(): void {
       lastRetryableError.value = assembler.lastRetryableError;
+    }
+
+    /** Assembler mutates the array in place; force ref subscribers to refresh. */
+    function notifyBlocksChanged(): void {
+      triggerRef(displayBlocks);
+      syncLastRetryableError();
     }
 
     function addEvent(event: AgentSessionEvent): void {
@@ -54,7 +59,7 @@ export function createSessionStore(id: string, options: { teamLeader?: boolean }
         isStreaming.value = false;
       }
       assembler.applyEvent(event);
-      syncLastRetryableError();
+      notifyBlocksChanged();
     }
 
     function addEvents(newEvents: AgentSessionEvent[]): void {
@@ -69,13 +74,13 @@ export function createSessionStore(id: string, options: { teamLeader?: boolean }
       clipboardImages: Array<{ mimeType: string }> = [],
     ): string | null {
       const blockId = assembler.appendOptimisticUserMessage(text, filePaths, clipboardImages);
-      syncLastRetryableError();
+      notifyBlocksChanged();
       return blockId;
     }
 
     function failOptimisticUserMessage(blockId: string | null, message: string): void {
       assembler.failOptimisticUserMessage(blockId, message);
-      syncLastRetryableError();
+      notifyBlocksChanged();
     }
 
     /**
@@ -86,14 +91,14 @@ export function createSessionStore(id: string, options: { teamLeader?: boolean }
     function loadMessages(messages: AgentMessage[]): void {
       clearSession();
       assembler.loadEntries(messages.map((message) => ({ type: "message", message })));
-      syncLastRetryableError();
+      notifyBlocksChanged();
     }
 
     function clearSession(): void {
       isStreaming.value = false;
       errorMessage.value = null;
       assembler.clear();
-      syncLastRetryableError();
+      notifyBlocksChanged();
     }
 
     return {
@@ -112,4 +117,3 @@ export function createSessionStore(id: string, options: { teamLeader?: boolean }
 }
 
 export const useSessionStore = createSessionStore("session");
-export const useTeamLeaderSessionStore = createSessionStore("team-leader-session", { teamLeader: true });

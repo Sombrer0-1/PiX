@@ -22,7 +22,7 @@ const VALID_PLAN_COMMAND_TYPES = new Set([
   "get_snapshot",
 ]);
 
-/** Structural guard with per-type required sub-fields (mirrors isTeamCommand). */
+/** Structural guard with per-type required sub-fields. */
 export function isPlanCommand(cmd: unknown): cmd is PlanCommand {
   if (typeof cmd !== "object" || cmd === null || !("type" in cmd)) return false;
   const type = (cmd as Record<string, unknown>).type;

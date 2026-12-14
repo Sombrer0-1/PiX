@@ -1,5 +1,5 @@
 /**
- * Vue Application Entry Point
+ * Vue Application Entry Point (web)
  */
 
 import { createApp } from "vue";
@@ -14,7 +14,11 @@ import "katex/dist/katex.min.css";
 import App from "./App.vue";
 import router from "./router";
 import "./assets/styles/main.css";
-import "./types/ipc"; // Register global type declarations
+import "./types/ipc";
+import { installWebPixApi } from "./utils/web-bridge";
+
+// Install HTTP/WebSocket PixApi before any store touches window.pixApi.
+installWebPixApi();
 
 const vuetify = createVuetify({
   components: { ...vuetifyComponents },

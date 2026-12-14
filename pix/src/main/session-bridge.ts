@@ -1,8 +1,6 @@
-import { createHash } from "crypto";
 import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeFileSync } from "fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "path";
 import { lockSync } from "proper-lockfile";
-import { shell } from "electron";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import {
 	completeSimple,
@@ -23,35 +21,25 @@ import {
 	type RequestUserInputResponse,
 	type SessionShutdownEvent,
 	type SessionStartEvent,
-	type SessionEntry,
 	type ToolDefinition,
-	createAgentSession,
 	SessionManager,
 	SettingsManager,
 	AuthStorage,
-	DefaultResourceLoader,
 	ModelRegistry,
 	getAgentDir,
 } from "@earendil-works/pi-coding-agent";
-import { aggregateSubagentUsage, isSubagentDetails } from "@earendil-works/pix-runtime/shared/subagent-types";
 import { btwValidateQuestion, type BtwAskResult } from "../shared/types.js";
 import { createSideQuestionCoordinator, type SideQuestionCoordinator } from "./btw/side-question.js";
 import {
-	createSoloExtensionFactories,
 	createSoloSession,
 	McpAdapter,
 	setSessionAcp,
 	type SoloSession,
 } from "@earendil-works/pix-runtime";
-import { SHELL_BACKGROUND_TOOLS } from "@earendil-works/pix-runtime/subagent/subagent-runner.js";
-import { SUBAGENT_TOOL_NAME } from "@earendil-works/pix-runtime/subagent/subagent-tool.js";
-import type { AgentTaskService } from "@earendil-works/pix-runtime/agent-task/agent-task-service.js";
 import type { PlanController, PlanTaskLinkHydration } from "@earendil-works/pix-runtime/plan/plan-controller.js";
 import type { TodoController } from "@earendil-works/pix-runtime/todo/todo-controller.js";
-import type { WorkerThreadWorkflowEngine } from "@earendil-works/pix-runtime/workflow/engine/index.js";
-import type { WorkflowRecorder } from "@earendil-works/pix-runtime/workflow/recorder.js";
 import type { ProductEventCollector } from "./product-event-collector.js";
-import type { TeamManager } from "./team-manager.js";
+import type { ExtensionFactory } from "@earendil-works/pi-coding-agent";
 import {
 	createProjectExecutionContext,
 	disposeProjectExecutionContext,
@@ -86,11 +74,6 @@ import type {
 import { type CustomApi, type CustomProviderConfig, SENTINEL, type FetchProviderModelsResult } from "../shared/custom-providers.js";
 import { fetchProviderModels, resolveApiKeyForProbe } from "./providers/fetch-models.js";
 import { processChatFiles } from "./chat-files.js";
-import { SCREENSHOT_RETENTION_CHUNK } from "./computer-use/contracts.js";
-import { createComputerActTool, createComputerObserveTool } from "./computer-use/computer-tools.js";
-import { createComputerUseExtension } from "./computer-use/computer-use-extension.js";
-import type { ComputerUseService } from "./computer-use/computer-use-service.js";
-import type { ComputerUseSessionController } from "./computer-use/session-controller.js";
 
 interface ExitPayload {
 	code: number | null;
@@ -124,18 +107,12 @@ type PiSettingApplyResult = {
 	reapplyModelScope?: boolean;
 };
 
-export type SessionBridgeRole = "single" | "team-leader";
-
 export interface SessionBridgeOptions {
-	role?: SessionBridgeRole;
-	teamManager?: TeamManager;
 	/** App-level anonymous product-event collector (1.4.0); injected by index.ts. */
 	productEventCollector?: ProductEventCollector;
-	/** App-level agent task service (1.4.1); injected by index.ts. */
-	agentTaskService?: AgentTaskService;
-	workflowCacheDir?: string;
-	/** App-level computer-use service (PiX 1.5.0); injected by index.ts for the solo bridge only (team-leader ignores it). */
-	computerUseService?: ComputerUseService;
+	/** Optional mock provider extension (PIX_MOCK / empty auth). */
+	mockExtensionFactory?: ExtensionFactory;
+	mockModel?: { provider: string; modelId: string };
 }
 
 const TAKE_HER_EYES_TIMEOUT_MS = 45_000;
@@ -222,7 +199,6 @@ interface RuntimeGeneration extends SoloSession {
 	readonly genId: number;
 	readonly agentDir: string;
 	readonly auxiliaryUsage: AuxiliaryUsageTotals;
-	readonly computerUse: ComputerUseSessionController | null;
 }
 
 function globPatternToRegExp(pattern: string): RegExp {
@@ -540,13 +516,9 @@ function readParentAcp(parentSession: string | undefined): boolean | undefined {
 }
 
 export class SessionBridge {
-	private readonly _role: SessionBridgeRole;
 	private _productEventCollector: ProductEventCollector | undefined;
-	/** App-level agent task service (1.4.1); owned by index.ts, borrowed. */
-	private readonly _agentTaskService: AgentTaskService | undefined;
-	private readonly _workflowCacheDir: string | undefined;
-	/** App-level computer-use service (PiX 1.5.0); owned by index.ts, solo bridge only. */
-	private _computerUseService: ComputerUseService | undefined;
+	private readonly _mockExtensionFactory: ExtensionFactory | undefined;
+	private readonly _mockModel: { provider: string; modelId: string } | undefined;
 	/** First activate in this process is app_restart; later session switches are session_reopen. */
 	private _planTaskLinkHydration: PlanTaskLinkHydration = "app_restart";
 	private _session: AgentSession | null = null;
@@ -560,7 +532,6 @@ export class SessionBridge {
 	/** Sole-owned execution context (backend lifecycle). Borrowed refs must not dispose. */
 	private _executionContext: ProjectExecutionContext | null = null;
 	private _guiSettings: GuiSettings | undefined;
-	private _teamManager: TeamManager | null = null;
 	private _unsubscribe: (() => void) | null = null;
 	private _auxiliaryUsage = createEmptyAuxiliaryUsage();
 	private _eyeUsage = createEmptyAuxiliaryUsage();
@@ -599,9 +570,8 @@ export class SessionBridge {
 	/**
 	 * 1.4.2 (R4): whole-app shutdown flag set by index.ts cleanup only. A
 	 * "quit" close is an app_shutdown ONLY when this is set; stop-pi / project
-	 * switch (start) / team-mode switch keep session_close semantics so
-	 * task-linked waiting steps survive as waiting_input+paused while the app
-	 * level task service keeps running them.
+	 * switch (start) keeps session_close semantics so task-linked waiting
+	 * steps survive as waiting_input+paused.
 	 */
 	private _appShuttingDown = false;
 	/**
@@ -620,29 +590,17 @@ export class SessionBridge {
 	private _sessionsStateListeners: Array<(payload: SessionsStatePayload) => void> = [];
 
 	constructor(options: SessionBridgeOptions = {}) {
-		this._role = options.role ?? "single";
-		this._teamManager = this._role === "team-leader" ? options.teamManager ?? null : null;
 		this._productEventCollector = options.productEventCollector;
-		this._agentTaskService = options.agentTaskService;
-		this._workflowCacheDir = options.workflowCacheDir;
-		// Computer use is solo-only: the team-leader bridge ignores the
-		// injection; subagent / workflow / AgentTask sessions never mount the tools.
-		this._computerUseService = this._role === "single" ? options.computerUseService : undefined;
-		if (this._computerUseService) {
-			// The service reads the foreground controller through this provider;
-			// the bridge never exposes the driver client itself.
-			this._computerUseService.setForegroundControllerProvider(() => this._generation?.computerUse ?? null);
-		}
+		this._mockExtensionFactory = options.mockExtensionFactory;
+		this._mockModel = options.mockModel;
 	}
 
 	async start(location: ProjectLocation | string, guiSettings?: GuiSettings): Promise<void> {
 		const projectLocation = this._coerceLocation(location);
 		this._assertProjectDirectory(projectLocation);
 
-		// Create + warm the candidate context FIRST. On failure the previous
-		// runtime is left untouched (wsl_plan.md §4.8). For Windows this is a
-		// trivial no-backend context; for WSL it validates the distro, `test -d`
-		// the logical cwd, and warms the backend before we touch the old session.
+		// Create the candidate context FIRST. On failure the previous
+		// runtime is left untouched. The lite host uses a local no-backend context.
 		const candidateContext = await createProjectExecutionContext(projectLocation);
 
 		// Candidate succeeded: stop the old runtime and take over the new context.
@@ -659,9 +617,6 @@ export class SessionBridge {
 		this._guiSettings = guiSettings;
 
 		try {
-			if (this._role === "team-leader") {
-				this._authStorage = AuthStorage.create(join(getAgentDir(), "auth.json"));
-			}
 			const settingsManager = this._createSettingsManager(this._physicalCwd);
 			const sessionDir = this._getSessionDir(this._physicalCwd, settingsManager.getSessionDir());
 			this._sessionManager = SessionManager.continueRecent(this._physicalCwd, sessionDir);
@@ -703,7 +658,6 @@ export class SessionBridge {
 		this._physicalCwd = "";
 		this._logicalCwd = "";
 		// SessionBridge is the sole owner of the context/backend; release it here.
-		// Borrowed references (Team workers) never dispose.
 		await disposeProjectExecutionContext(previousContext);
 		if (hadSession) {
 			this._emitLifecycle("exit", { code: 0, signal: null, stderr: "" });
@@ -718,40 +672,21 @@ export class SessionBridge {
 	/**
 	 * 1.4.2 (R4): mark the bridge for whole-app shutdown (index.ts cleanup).
 	 * Only this path maps a "quit" close to PlanDisposeReason app_shutdown;
-	 * user-initiated stops (stop-pi / project switch / team-mode switch) stay
+	 * user-initiated stops (stop-pi / project switch) stay
 	 * session_close so task-linked waiting steps keep waiting_input+paused.
 	 */
 	markAppShuttingDown(): void {
 		this._appShuttingDown = true;
 	}
 
-	/** Solo Plan controller of the current generation (null for team-leader). */
+	/** Solo Plan controller of the current generation. */
 	getPlanController(): PlanController | null {
 		return this._generation?.planController ?? null;
 	}
 
-	/** Solo workflow recorder of the current generation (null for team-leader); ipc-handlers resync against this instance. */
-	getWorkflowRecorder(): WorkflowRecorder | null {
-		return this._generation?.workflowRecorder ?? null;
-	}
-
-	/** Solo workflow engine of the current generation (null for team-leader); the cancel_run command path cancels through this instance. */
-	getWorkflowEngine(): WorkerThreadWorkflowEngine | null {
-		return this._generation?.workflowEngine ?? null;
-	}
-
-	/** Solo todo controller of the current generation (null for team-leader); ipc-handlers resync against this instance. */
+	/** Solo todo controller of the current generation; ipc-handlers resync against this instance. */
 	getTodoController(): TodoController | null {
 		return this._generation?.todoController ?? null;
-	}
-
-	/**
-	 * Parent-session entry stream for the workflow recorder's restore fallback
-	 * (plan §4.9): injected into subscribeWorkflowEventForwarding by
-	 * ipc-handlers, which cannot reach the session manager itself.
-	 */
-	getSessionWorkflowEntries(): SessionEntry[] {
-		return this._sessionManager?.getEntries() ?? [];
 	}
 
 	/** Get the current working directory (empty if no session started). */
@@ -770,9 +705,7 @@ export class SessionBridge {
 	}
 
 	/**
-	 * Borrowed execution context; callers must not dispose it. Null if no session
-	 * is started. TeamManager reuses the leader backend object identity from here
-	 * (wsl_plan.md §4.8).
+	 * Borrowed execution context; callers must not dispose it. Null if no session.
 	 */
 	getExecutionContext(): ProjectExecutionContext | null {
 		return this._executionContext;
@@ -804,9 +737,7 @@ export class SessionBridge {
 		const sessions = await SessionManager.list(physicalPath, sessionDir, undefined, {
 			includeAllMessagesText: false,
 		});
-		// SessionInfo.cwd is model-visible: translate the stored physical cwd back
-		// to logical in WSL mode. SessionInfo.path is the physical JSONL path and
-		// is not shown to the model (wsl_plan.md §4.8).
+		// SessionInfo.path is the physical JSONL path and is not shown to the model.
 		const displayPath = this._executionContext?.executionBackend?.paths.displayPath;
 		return sessions.map((session) => ({
 			path: session.path,
@@ -861,16 +792,7 @@ export class SessionBridge {
 	}
 
 	async abort(): Promise<void> {
-		const session = this._getSession();
-		if (this._role === "team-leader") {
-			// A user abort in team mode maps to pausing the roundtable: the host
-			// session is not a discussion participant and never drives the seats.
-			await this._teamManager?.pause();
-			// Team abort is a runtime boundary: queued Leader steering/follow-up
-			// messages belong to the invalidated epoch and must not run on resume.
-			session.clearQueue();
-		}
-		await session.abort();
+		await this._getSession().abort();
 	}
 
 	/** Manually retry the last failed turn (user-initiated, bypasses auto-retry setting). */
@@ -934,7 +856,7 @@ export class SessionBridge {
 		const resolvedTarget = resolve(sessionPath);
 		// Stage B D2.9: switching to the current path is a no-op under the
 		// parallel model (the old abort+reopen collapsed the running turn).
-		if (this._role === "single" && this._session?.sessionFile && resolve(this._session.sessionFile) === resolvedTarget) {
+		if (this._session?.sessionFile && resolve(this._session.sessionFile) === resolvedTarget) {
 			return { cancelled: false };
 		}
 		const previousSessionFile = this._session?.sessionFile;
@@ -952,8 +874,7 @@ export class SessionBridge {
 
 		this._sessionManager = SessionManager.open(sessionPath, currentSessionManager.getSessionDir(), this._physicalCwd);
 		// switchSession only replaces the session manager; the context (and thus
-		// _physicalCwd/_logicalCwd/backend) is immutable for the session lifetime.
-		// A distro/cwd change requires stop + start (wsl_plan.md §4.8).
+		// _physicalCwd/_logicalCwd) is immutable for the session lifetime.
 		const result = await this._createSession(this._physicalCwd, this._sessionManager, {
 			type: "session_start",
 			reason: "resume",
@@ -1260,10 +1181,7 @@ export class SessionBridge {
 	 * models.json lock (mirrors auth-storage's acquireLockSyncWithRetry) so two
 	 * writers cannot interleave. The write is atomic (temp file + rename,
 	 * created mode 0600) and followed by chmod 0600. When a session is active
-	 * the leader registry is refreshed and its schema error returned. Team
-	 * workers hold independent registries that are NOT refreshed here, so
-	 * workersStale is set when team mode is active to let the UI prompt a
-	 * restart.
+	 * the model registry is refreshed and its schema error returned.
 	 */
 	setCustomProviders(incoming: Record<string, CustomProviderConfig>): {
 		success: boolean;
@@ -1272,7 +1190,6 @@ export class SessionBridge {
 		workersStale?: boolean;
 		error?: string;
 	} {
-		const teamActive = this._role === "team-leader" && (this._teamManager?.hasActiveTeam() ?? false);
 		try {
 			this.withModelsLock(() => {
 				const modelsPath = join(getAgentDir(), "models.json");
@@ -1384,7 +1301,7 @@ export class SessionBridge {
 			} else {
 				sessionActive = false;
 			}
-			return { success: true, schemaError, sessionActive, workersStale: teamActive };
+			return { success: true, schemaError, sessionActive, workersStale: false };
 		} catch (err) {
 			return {
 				success: false,
@@ -2221,8 +2138,7 @@ export class SessionBridge {
 		if (filePaths && filePaths.length > 0) {
 			const processed = await processChatFiles(filePaths, this._physicalCwd, {
 				autoResizeImages: session.settingsManager.getImageAutoResize(),
-				// WSL: translate physical attachment paths to logical so the model
-				// never sees UNC/drive letters; also skips macOS NFD probing.
+				// Optional display-path translation for attachment paths.
 				displayPath: this._executionContext?.executionBackend?.paths.displayPath,
 			});
 			if (processed.text) parts.push(processed.text);
@@ -2429,18 +2345,6 @@ export class SessionBridge {
 			cacheWrite: this._eyeUsage.cacheWrite,
 			cost: this._eyeUsage.cost,
 		};
-		const sessionId = this._session?.sessionId;
-		if (!this._agentTaskService || !sessionId) {
-			return totals;
-		}
-		for (const task of this._agentTaskService.getAll().tasks) {
-			if (task.parentSessionId !== sessionId) continue;
-			totals.input += task.usage.input;
-			totals.output += task.usage.output;
-			totals.cacheRead += task.usage.cacheRead;
-			totals.cacheWrite += task.usage.cacheWrite;
-			totals.cost += task.usage.cost;
-		}
 		return totals;
 	}
 
@@ -2514,10 +2418,8 @@ export class SessionBridge {
 			value === "xhigh";
 	}
 
-	private _getSessionDir(cwd: string, defaultSessionDir: string | undefined): string | undefined {
-		if (this._role === "single") return defaultSessionDir;
-		const cwdHash = createHash("sha1").update(cwd).digest("hex");
-		return join(getAgentDir(), "team-leader-sessions", cwdHash);
+	private _getSessionDir(_cwd: string, defaultSessionDir: string | undefined): string | undefined {
+		return defaultSessionDir;
 	}
 
 	private _assertSessionPathInNamespace(sessionPath: string, sessionDir: string): void {
@@ -2548,16 +2450,11 @@ export class SessionBridge {
 		const requestUserInput = (request: RequestUserInputRequest, signal?: AbortSignal) =>
 			this._requestUserInputForGeneration(userInputState, request, signal);
 		const sessionOptions = { cwd, agentDir, sessionManager, settingsManager, sessionStartEvent, requestUserInput };
-		let computerUse: ComputerUseSessionController | null = null;
 		let session: AgentSession | undefined;
 		try {
-			if (this._role === "single") {
+			{
 				const auxiliaryUsage = createEmptyAuxiliaryUsage();
 				const solo = await createSoloSession({
-					runtime: {
-						taskService: this._agentTaskService,
-						workflowCacheDir: this._workflowCacheDir ?? join(agentDir, "workflow-cache"),
-					},
 					context,
 					sessionOptions,
 					preparePlanningPrompt: async (request) => {
@@ -2587,62 +2484,34 @@ export class SessionBridge {
 						auxiliaryUsage.cacheWrite += usage.cacheWrite;
 						auxiliaryUsage.cost += usage.cost;
 					},
-					recordProductEvent: (event) => this._productEventCollector?.record(event),
-					hostTools: ({ getSession, isPlanRestricted }) => {
-						const service = this._computerUseService;
-						if (!service?.isGloballyEnabled()) return {};
-						const controller = service.createController({
-							genId,
-							getSession,
-							getSessionManager: () => sessionManager,
-							isForeground: () => this._generation?.genId === genId,
-							requestUserInput,
-							isPlanRestricted,
-						});
-						computerUse = controller;
-						return {
-							extensionFactories: [createComputerUseExtension(controller, () => ({
-								keepRecent: service.getResolvedSettings().keepRecentScreenshots,
-								chunk: SCREENSHOT_RETENTION_CHUNK,
-							}))],
-							customTools: [
-								createComputerObserveTool(controller) as ToolDefinition,
-								createComputerActTool(controller) as ToolDefinition,
-							],
-						};
-					},
+					recordProductEvent: (event) => this._productEventCollector?.record(event as never),
+					hostTools: () => ({
+						extensionFactories: this._mockExtensionFactory ? [this._mockExtensionFactory] : [],
+					}),
 				});
-				this._generation = { ...solo, genId, agentDir, auxiliaryUsage, computerUse };
+				this._generation = { ...solo, genId, agentDir, auxiliaryUsage };
 				this._authStorage = solo.authStorage;
 				this._mcpAdapter = solo.mcpAdapter;
 				this._applyEnabledModelScope(solo.session);
+				if (this._mockModel) {
+					const model = solo.session.modelRegistry.find(this._mockModel.provider, this._mockModel.modelId);
+					if (model) {
+						await solo.session.setModel(model);
+						console.log("[SessionBridge] mock model selected:", this._mockModel.provider + "/" + this._mockModel.modelId);
+					} else {
+						console.warn("[SessionBridge] mock model not found in registry:", this._mockModel);
+					}
+				}
+				try {
+					const toolNames = solo.session.getActiveToolNames();
+					console.log("[SessionBridge] active tools:", JSON.stringify(toolNames));
+				} catch (err) {
+					console.warn("[SessionBridge] failed to list active tools:", err);
+				}
 				return solo;
 			}
-
-			// The Team leader session supplies project services to the roundtable.
-			const mcpAdapter = new McpAdapter({ allowStdio: !context.isWsl });
-			this._mcpAdapter = mcpAdapter;
-			const resourceLoader = new DefaultResourceLoader({
-				cwd,
-				agentDir,
-				settingsManager,
-				extensionFactories: createSoloExtensionFactories(mcpAdapter, () => sessionManager),
-			});
-			await resourceLoader.reload();
-			const result = await createAgentSession({
-				...sessionOptions,
-				runtimeCwd: context.logicalCwd,
-				executionBackend: context.executionBackend,
-				runtimeEnvironmentOverride: context.runtimeEnvironmentOverride,
-				resourceLoader,
-				authStorage: this._authStorage ?? undefined,
-				excludeTools: context.isWsl ? [...SHELL_BACKGROUND_TOOLS] : undefined,
-			});
-			session = result.session;
-			this._applyEnabledModelScope(session);
-			return result;
 		} catch (error) {
-			if (!this._generation) await this._disposeComputerUseController(computerUse);
+
 			await this._disposeCandidateRuntime(session);
 			throw error;
 		}
@@ -2661,7 +2530,7 @@ export class SessionBridge {
 				appShuttingDown: this._appShuttingDown,
 				markInputClosing: () => this._markUserInputStateClosing(userInput),
 				closeInput: () => this._settleClosedUserInputState(userInput),
-				disposeHostTools: () => this._disposeComputerUseController(generation.computerUse),
+				disposeHostTools: async () => {},
 			}).catch((error: unknown) => console.error("[SessionBridge] Error closing candidate session:", error));
 			return;
 		}
@@ -2674,15 +2543,6 @@ export class SessionBridge {
 		}
 	}
 
-	private async _disposeComputerUseController(
-		controller: ComputerUseSessionController | null | undefined,
-	): Promise<void> {
-		try {
-			await controller?.dispose();
-		} catch (err: unknown) {
-			console.error("[SessionBridge] Error during computer-use controller dispose:", err);
-		}
-	}
 
 	private async _activateSession(session: AgentSession): Promise<void> {
 		this._session = session;
@@ -2691,7 +2551,6 @@ export class SessionBridge {
 			await this._bindExtensions();
 			this._auxiliaryUsage = this._generation?.auxiliaryUsage ?? createEmptyAuxiliaryUsage();
 			this._eyeUsage = createEmptyAuxiliaryUsage();
-			this._rebuildAuxiliaryUsageFromHistory(session);
 			if (this._generation) {
 				await this._generation.initialize({ taskLinkHydration: this._planTaskLinkHydration });
 				this._planTaskLinkHydration = "session_reopen";
@@ -2721,34 +2580,6 @@ export class SessionBridge {
 		}
 		this._validSoloSessionRecorded = true;
 		this._productEventCollector?.recordValidSoloSession();
-	}
-
-	/**
-	 * Rebuild subagent usage for a resumed parent session by scanning persisted
-	 * agent tool result messages. Only messages that pass the shared type guard
-	 * are aggregated; live terminal tasks keep reporting through the runner.
-	 * Both write the same generation-bound accumulator.
-	 */
-	private _rebuildAuxiliaryUsageFromHistory(session: AgentSession): void {
-		const accumulator = this._generation?.auxiliaryUsage;
-		if (!accumulator) {
-			return;
-		}
-		for (const message of session.messages) {
-			if (message.role !== "toolResult") {
-				continue;
-			}
-			const toolMessage = message as ToolResultMessage;
-			if (toolMessage.toolName !== SUBAGENT_TOOL_NAME || !isSubagentDetails(toolMessage.details)) {
-				continue;
-			}
-			const usage = aggregateSubagentUsage(toolMessage.details);
-			accumulator.input += usage.input;
-			accumulator.output += usage.output;
-			accumulator.cacheRead += usage.cacheRead;
-			accumulator.cacheWrite += usage.cacheWrite;
-			accumulator.cost += usage.cost;
-		}
 	}
 
 	private async _closeCurrentSession(
@@ -2813,7 +2644,7 @@ export class SessionBridge {
 					markInputClosing: () => this._markUserInputStateClosing(userInput),
 					closeInput: () => this._settleClosedUserInputState(userInput),
 					onBeforeParentClose: teardownActiveFields,
-					disposeHostTools: () => this._disposeComputerUseController(generation.computerUse),
+					disposeHostTools: async () => {},
 				});
 			} catch (err) {
 				console.error("[SessionBridge] Error during Solo session close:", err);
@@ -2857,11 +2688,11 @@ export class SessionBridge {
 	/**
 	 * Stage B D2 entry point: on switch/new/fork, detach the busy active solo
 	 * session to the background instead of closing it. Returns false (caller
-	 * falls back to the historical close) when idle, team-mode, or the session
+	 * falls back to the historical close) when idle, or the session
 	 * has no persisted file to re-attach by.
 	 */
 	private _detachActiveSessionIfBusy(): boolean {
-		if (this._role !== "single" || !this._isSessionBusy()) {
+		if (!this._isSessionBusy()) {
 			return false;
 		}
 		return this._detachActiveSession();
@@ -2873,7 +2704,7 @@ export class SessionBridge {
 	 * (I1/I2), unsubscribe the FORWARDING subscription (background events must
 	 * never reach _eventListeners, H6), clear the renderer input card with a
 	 * "session_backgrounded" dismissal WITHOUT settling the bridge queue,
-	 * keep plan/session/MCP/workflow/foreground groups alive, attach the D5
+	 * keep plan/session/MCP/foreground groups alive, attach the D5
 	 * state-tracking subscription, broadcast, and enforce the running cap.
 	 * Synchronous end to end so no background event can slip between the
 	 * subscription swaps.
@@ -2940,9 +2771,6 @@ export class SessionBridge {
 			this._onBackgroundSessionEvent(record, event as AgentSessionEvent);
 		});
 		this._backgroundSessions.set(path, record);
-		// Computer use: the detached generation is no longer foreground -
-		// revoke grants, release the desktop lease and abort an in-flight act.
-		generation.computerUse?.onBackgrounded();
 		// D2.7: broadcast the new live set.
 		this._broadcastSessionsState();
 		// D2.8: cap enforcement is fire-and-forget so the switch is not blocked
@@ -2957,7 +2785,7 @@ export class SessionBridge {
 	 * calls _activateSession - its history rebuild would double-count a
 	 * generation that kept accumulating in the background, and
 	 * planController.restoreFromHistory is untested against a live controller.
-	 * Plan/workflow event forwarding is re-synced by ipc-handlers after the
+	 * Plan event forwarding is re-synced by ipc-handlers after the
 	 * switch command returns (existing resync hooks).
 	 */
 	private _attachBackgroundSession(record: BackgroundLiveSession): void {
@@ -2981,9 +2809,6 @@ export class SessionBridge {
 		this._auxiliaryUsage = record.generation.auxiliaryUsage;
 		this._eyeUsage = record.eyeUsage;
 		this._userInputState = record.userInput;
-		// Computer use: the re-attached generation is foreground again -
-		// re-read the session toggle entry and reconcile the active tool set.
-		record.generation.computerUse?.onForegrounded();
 		// D3.3: the suspended active request is re-sent once (the renderer has
 		// no card after the switch); queued items pump through the normal FIFO
 		// now that the state is active again.
@@ -3373,9 +3198,8 @@ export class SessionBridge {
 
 	/**
 	 * Translate a session's stored cwd into the model-visible logical cwd.
-	 * Stored cwd is physical; under WSL it is converted via the active backend's
-	 * displayPath, or falls back to the location's logical path when no backend
-	 * is active. Windows returns the path unchanged.
+	 * A displayPath translator is used when present. A leftover WSL location
+	 * falls back to its logical path; local projects return the stored path.
 	 */
 	private _toLogicalCwd(
 		storedCwd: string | undefined,
@@ -3393,8 +3217,7 @@ export class SessionBridge {
 		if (!physicalPath) {
 			throw new Error("Project directory is required.");
 		}
-		// Check the host-visible physical path, but report the model-visible
-		// logical path so WSL diagnostics never leak UNC/drive letters (§9.1).
+		// Check the host-visible physical path and report location.path.
 		if (!existsSync(physicalPath)) {
 			throw new Error(`Project directory does not exist: ${location.path}`);
 		}

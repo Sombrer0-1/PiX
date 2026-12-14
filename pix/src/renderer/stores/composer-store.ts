@@ -9,7 +9,7 @@
  * button fire the invisible draft).
  *
  * Drafts are keyed by session file (fallback: session id). Switching session,
- * project, or solo/team loads that slot; unmounting CenterPanel keeps the
+ * or project loads that slot; unmounting CenterPanel keeps the
  * current slot so a task-center v-if does not wipe the draft. inputText and
  * attachments stay plain refs so storeToRefs / v-model keep working.
  */

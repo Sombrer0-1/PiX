@@ -1,19 +1,14 @@
 <script setup lang="ts">
 /**
- * CenterPanel - Main workspace column
- *
- * Owns the main session layout and team-mode split view.
+ * CenterPanel - Main workspace column (solo session).
  */
 import { computed, ref, watch, nextTick, onMounted } from "vue";
 import { storeToRefs } from "pinia";
 import { useWorkspaceSessionStore } from "../../composables/useWorkspaceSessionStore";
 import { useWorkspaceRpc } from "../../composables/useWorkspaceRpc";
-import { useRpc } from "../../composables/useRpc";
 import { useComposerStore } from "../../stores/composer-store";
 import { useBtw } from "../../composables/useBtw";
 import { useProjectStore } from "../../stores/project-store";
-import TeamProtocolPanel from "../team/TeamProtocolPanel.vue";
-import WindowTitlebar from "./WindowTitlebar.vue";
 import SessionView from "../session/SessionView.vue";
 import SessionTreeView from "../session/SessionTreeView.vue";
 import ForkDialog from "../session/ForkDialog.vue";
@@ -25,52 +20,25 @@ import ClarificationCard from "../input/ClarificationCard.vue";
 import ClarificationChip from "../input/ClarificationChip.vue";
 import { deriveSessionTitle } from "@/utils/session-title";
 import { useSettingsStore } from "../../stores/settings-store";
-import { useTeamStore } from "../../stores/team-store";
-import TeamDashboard from "../team/TeamDashboard.vue";
-import WorkerStatusBar from "../team/WorkerStatusBar.vue";
 import PlanModeToggle from "../plan/PlanModeToggle.vue";
 import PlanCard from "../plan/PlanCard.vue";
-import ComputerUseToggle from "../computer-use/ComputerUseToggle.vue";
-import ComputerUseActivityBar from "../computer-use/ComputerUseActivityBar.vue";
 import { usePlanStore } from "../../stores/plan-store";
-import { useWorkflowStore } from "../../stores/workflow-store";
 import { useTodoStore } from "../../stores/todo-store";
-import { useAgentTaskStore } from "../../stores/agent-task-store";
-import { useComputerUseStore } from "../../stores/computer-use-store";
-import TaskCenterView from "../agent-task/TaskCenterView.vue";
 import { btwValidateQuestion } from "@shared/types.js";
-import type { AgentTaskInfo, PlanStatus } from "@shared/types.js";
-import type { DeliverableVersion } from "@shared/team-types.js";
+import type { PlanStatus } from "@shared/types.js";
 import type { RequestUserInputRequest, RequestUserInputQuestion, RpcSlashCommand } from "@/types/rpc";
 import { thinkingLevelLabel } from "../../utils/thinking-labels";
 
 const sessionStore = useWorkspaceSessionStore();
 const rpc = useWorkspaceRpc();
-const soloRpc = useRpc();
 const btw = useBtw();
 const projectStore = useProjectStore();
 const settingsStore = useSettingsStore();
-const teamStore = useTeamStore();
 const planStore = usePlanStore();
-const workflowStore = useWorkflowStore();
 const todoStore = useTodoStore();
-const agentTaskStore = useAgentTaskStore();
-const computerUseStore = useComputerUseStore();
 
-/** sessionId -> 会话名（任务中心行/详情来源展示）。team 模式下任务挂在 host
- *  运行时会话上，所以取团队会话列表；席位 session 与 agent-task 无关。 */
-const agentTaskSessionNames = computed(() => {
-  const names: Record<string, string> = {};
-  const sessions = teamStore.teamMode ? projectStore.teamSessions : projectStore.sessions;
-  for (const session of sessions) {
-    if (session.name) names[session.id] = session.name;
-  }
-  return names;
-});
 
-/** 任务 tab 之外的会话视图切换：关闭任务中心并切回对应会话语义。 */
 function switchSessionView(mode: ViewMode): void {
-  agentTaskStore.closeTaskCenter();
   sessionViewMode.value = mode;
 }
 
@@ -98,12 +66,10 @@ const emit = defineEmits<{
 
 type ViewMode = "session" | "tree";
 type ExecutionMode = "read-only" | "approval" | "unattended";
-type WorkspaceMode = "solo" | "team";
 /** 会话视图模式（打开任务中心前的视图；任务中心经 store.centerOpen 顶层渲染）。 */
 const sessionViewMode = ref<ViewMode>("session");
 const showExportMenu = ref(false);
 const showForkDialog = ref(false);
-const showSwitchToSoloConfirmDialog = ref(false);
 const showExecutionModeMenu = ref(false);
 const contentArea = ref<HTMLElement | null>(null);
 /** SessionView 窗口化 API（仅 windowed 时生效；分支树视图下为 null）。 */
@@ -141,7 +107,7 @@ async function cancelRetry(): Promise<void> {
 // Composer state. inputText/attachments live in the composer draft store so
 // they survive CenterPanel unmounts; the textarea binds v-model="inputText"
 // and no code writes its DOM value. Drafts are per session file so switching
-// session / project / solo-team does not leak the previous input.
+// session / project does not leak the previous input.
 const composerStore = useComposerStore();
 const { inputText, attachments } = storeToRefs(composerStore);
 watch(
@@ -212,14 +178,9 @@ const projectName = computed(() => projectStore.currentProject?.name || "");
 const environmentLabel = computed(() => {
   const env = rpc.executionEnvironment.value;
   if (!env) return "";
-  if (env.kind === "wsl") return `WSL · ${env.distro}`;
-  return "Windows";
+  return "本地";
 });
 const sessionName = computed(() => {
-  if (teamStore.teamMode) {
-    // 圆桌是讨论面；host 会话名不是这一场的标题。
-    return teamStore.roundtable?.name?.trim() || "圆桌讨论";
-  }
   const explicitName = rpc.sessionState.value?.sessionName?.trim();
   if (explicitName) return explicitName;
   return deriveSessionTitle(projectStore.currentSession);
@@ -235,29 +196,11 @@ const isBusy = computed(() => isStreaming.value || isCompacting.value);
 /** 停止已发出但尚未落地（abort 乐观标志 + 仍在运行/压缩）：按钮转圈、状态条显示"停止中"。 */
 const stopPending = computed(() => rpc.stopRequested.value && (isStreaming.value || isCompacting.value));
 
-// ── 后台任务提示条（R4c）：solo 空闲 + 当前会话仍有活跃后台任务 ──
 const currentSessionId = computed(() => rpc.sessionState.value?.sessionId ?? null);
-/** 会话范围过滤（activeTasks/waitingTasks 是全工作区镜像，须按会话裁剪，
- *  与 AgentTaskLauncher 的 parentSessionId 过滤同口径；会话未定时回退全局）。 */
-function sessionTaskFilter(task: AgentTaskInfo): boolean {
-  return currentSessionId.value === null || task.parentSessionId === currentSessionId.value;
-}
-const backgroundTaskCount = computed(() =>
-  !teamStore.teamMode && !isBusy.value
-    ? agentTaskStore.activeTasks.filter(sessionTaskFilter).length +
-      agentTaskStore.waitingTasks.filter(sessionTaskFilter).length
-    : 0,
-);
 const isEmptySession = computed(() => sessionStore.displayBlocks.value.length === 0);
 const acpEnabled = computed(() => rpc.sessionState.value?.acp?.enabled === true);
 const acpLocked = computed(() => rpc.sessionState.value?.acp?.locked === true);
 const showAcpToggle = computed(() => isEmptySession.value && rpc.isConnected.value);
-
-// 电脑操控：前台会话切换时拉取一次权威快照，
-// 让开关与活动条反映新会话（真相在主进程；此处只触发刷新，快照由 store 镜像）。
-watch(currentSessionId, () => {
-  void computerUseStore.refresh();
-});
 
 async function onAcpToggle(enabled: boolean | null): Promise<void> {
   if (acpLocked.value) return;
@@ -280,7 +223,6 @@ const streamingEffortLabel = computed(() => {
   const mapped = info?.thinkingLevelMap?.[level];
   return typeof mapped === "string" ? mapped : level;
 });
-const canUseTeamMode = computed(() => Boolean(projectStore.currentProject && rpc.isConnected.value));
 
 /** 本地 /btw 命令条目（命令面板同款来源标记）。 */
 const btwCommand: RpcSlashCommand = {
@@ -322,11 +264,8 @@ const PLAN_PHASE_PILL_CLASS: Partial<Record<PlanStatus, string>> = {
 
 const planArmed = ref(false);
 
-/** Solo 会话的当前 plan phase（团队模式无 Plan）。 */
-const soloPlanPhase = computed(() => (teamStore.teamMode ? null : planStore.planPhase));
-
-/** Solo 会话的当前 plan（团队模式无 Plan）；从未进入规划时为 null。 */
-const soloPlan = computed(() => (teamStore.teamMode ? null : planStore.currentPlan));
+const soloPlanPhase = computed(() => planStore.planPhase);
+const soloPlan = computed(() => planStore.currentPlan);
 
 /** 计划处于活跃中间态（终态后允许再次进入规划）。 */
 const planEntryBlocked = computed(() => {
@@ -337,15 +276,14 @@ const planEntryBlocked = computed(() => {
 
 /** 仅空闲且 armed 的 Solo composer 提交才走 enter_planning（一次）。 */
 const shouldEnterPlanning = computed(
-  () => planArmed.value && !teamStore.teamMode && !isBusy.value && !planEntryBlocked.value,
+  () => planArmed.value && !isBusy.value && !planEntryBlocked.value,
 );
 
 const planToggleDisabled = computed(
-  () => teamStore.teamMode || isBusy.value || planEntryBlocked.value || !rpc.isConnected.value,
+  () => isBusy.value || planEntryBlocked.value || !rpc.isConnected.value,
 );
 
 const planToggleDisableReason = computed(() => {
-  if (teamStore.teamMode) return "团队模式不支持规划";
   if (isCompacting.value) return "压缩中不可切换规划";
   if (isStreaming.value) return "运行中不可切换规划";
   if (soloPlanPhase.value === "planning_failed") return "规划失败，请先重试或放弃";
@@ -364,26 +302,7 @@ const planPillClass = computed(() => {
   return phase ? (PLAN_PHASE_PILL_CLASS[phase] ?? "") : "";
 });
 
-/** team 模式的状态来自圆桌生命周期（host 会话状态不是讨论状态）。 */
-const teamLifecycleText = computed(() => {
-  switch (teamStore.lifecycle) {
-    case "active": return "讨论中";
-    case "paused": return "已暂停";
-    case "stopped": return "已归档";
-    default: return "未开始";
-  }
-});
-
-const teamLifecycleClass = computed(() => {
-  switch (teamStore.lifecycle) {
-    case "active": return "status-running";
-    case "paused": return "status-compacting";
-    default: return "status-idle";
-  }
-});
-
 const statusText = computed(() => {
-  if (teamStore.teamMode) return teamLifecycleText.value;
   const planStatus = planPillText.value;
   if (planStatus) return planStatus;
   if (stopPending.value) return "停止中";
@@ -393,7 +312,6 @@ const statusText = computed(() => {
 });
 
 const statusClass = computed(() => {
-  if (teamStore.teamMode) return teamLifecycleClass.value;
   const planClass = planPillClass.value;
   if (planClass) return planClass;
   if (stopPending.value) return "status-compacting";
@@ -470,36 +388,6 @@ watch(
   { deep: true }
 );
 
-watch(canUseTeamMode, (available) => {
-  if (teamStore.isLoading) return;
-  if (!available && teamStore.teamMode) {
-    void teamStore.toggleTeamMode(projectStore.currentProject ?? undefined);
-  }
-});
-
-// 任务中心开关走 v-if 链，session-content 容器被销毁重建后 scrollTop 归零。
-// 本 watcher 在渲染前触发（打开时旧元素仍在），先捕获位置；关闭后容器回来时，
-// 跟随中则跳到底部，否则恢复原位置。
-let savedSessionScrollTop = 0;
-watch(
-  () => agentTaskStore.centerOpen,
-  (open) => {
-    if (open) {
-      savedSessionScrollTop = contentArea.value?.scrollTop ?? 0;
-      return;
-    }
-    void nextTick(() => {
-      const el = contentArea.value;
-      if (!el) return;
-      if (shouldStickToBottom.value) {
-        scrollContentToBottom();
-      } else {
-        void restoreScrollPosition(savedSessionScrollTop);
-      }
-    });
-  }
-);
-
 // PlanCard 自动展开跃迁（phase 变为 awaiting_approval/planning_failed 或生成
 // 失败，且未被手动折叠）时把卡片滚进视野。卡片是 session-content 的最后一个
 // 元素，block:"nearest" 只在卡片不可见时最小滚动：落点贴近底部时与底部跟随
@@ -514,32 +402,12 @@ watch(
   },
 );
 
-// 子代理与 workflow 子进程以独立的 AgentTask 计费，主会话在整段工具调用期间
-// 不产生任何会刷新 token 面板的会话事件（useRpc 只监听主会话流事件）。任务
-// 转为终态正是其 usage 落账的时刻，对终态计数做 watcher 补上这条刷新链路。
-const AGENT_TASK_TERMINAL_STATUSES: ReadonlySet<string> = new Set([
-  "completed",
-  "failed",
-  "cancelled",
-  "interrupted",
-]);
-const terminalAuxTaskCount = computed(
-  () => agentTaskStore.tasks.filter((task) => AGENT_TASK_TERMINAL_STATUSES.has(task.status)).length
-);
-watch(terminalAuxTaskCount, () => {
-  rpc.scheduleSessionStatsRefresh();
-});
-
 // Scroll to bottom on mount when there are existing blocks (e.g. navigating back from settings)
 onMounted(async () => {
   // Plan event mirror: subscribe once here so the PlanCard (v-if'ed on the
   // plan phase) never misses pushes; a remount replaces the subscription (§5.1).
   planStore.subscribeToEvents();
-  // Workflow run mirror: same subscription-point reasoning - the panel is
-  // v-if'ed on tool results, so subscribe next to the plan mirror; a remount
-  // replaces the subscription and get_snapshot re-syncs after session switch.
-  workflowStore.subscribeToEvents();
-  // Todo mirror: same reasoning, and load-bearing for the TodoCard - the card
+  // Todo mirror: load-bearing for the TodoCard - the card
   // is v-if'ed on hasVisibleContent (initially false), so a card-owned
   // subscription would never attach and the first todo_state would be missed
   // (the card would then never appear). CenterPanel subscribes instead.
@@ -689,137 +557,6 @@ async function setExecutionMode(mode: ExecutionMode): Promise<void> {
   }
 }
 
-async function setWorkspaceMode(mode: WorkspaceMode): Promise<void> {
-  const nextTeamMode = mode === "team";
-  if (teamStore.teamMode === nextTeamMode || teamStore.isLoading) return;
-
-  // Switching Team -> Solo disbands the running team and interrupts live
-  // worker work (only the on-disk snapshot survives). The dashboard's
-  // explicit "Stop Team" requires confirmation; the topbar toggle should not
-  // silently do the same. Confirm before disbanding an active team.
-  if (!nextTeamMode && teamStore.isTeamActive) {
-    showSwitchToSoloConfirmDialog.value = true;
-    return;
-  }
-
-  const ok = await teamStore.toggleTeamMode(projectStore.currentProject ?? undefined);
-  if (!ok) {
-    // toggleTeamMode returns false on failure (it does not throw) and records
-    // the cause in teamStore.lastError. TeamDashboard renders lastError, but
-    // it is not mounted while still in solo mode, so surface the failure here
-    // instead of leaving the button looking non-functional.
-    alert(`启动团队失败：${teamStore.lastError || "未知错误"}`);
-  }
-}
-
-async function confirmSwitchToSolo(): Promise<void> {
-  showSwitchToSoloConfirmDialog.value = false;
-  const ok = await teamStore.toggleTeamMode(projectStore.currentProject ?? undefined);
-  if (!ok) {
-    alert(`切换到单人模式失败：${teamStore.lastError || "未知错误"}`);
-  }
-}
-
-// ==========================================================================
-// 移交（§4.15 / H15）：绑定一个具体交付物版本，切前台到 solo 后交出
-// ==========================================================================
-
-/** 可移交的交付物版本：整理完成（ready）的最新一版；drafting 不交。 */
-function resolveHandoffVersion(): DeliverableVersion | null {
-  return teamStore.deliverables.find((version) => version.status === "ready") ?? null;
-}
-
-const handoffBusy = ref(false);
-
-/**
- * 等待单人运行环境就绪。切前台后 single 可能仍在启动（WSL 还要预热），
- * 就绪前的 newSession / enter_planning 会打到空的运行环境上。
- */
-async function waitForSingleReady(timeoutMs = 10_000): Promise<boolean> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (soloRpc.isConnected.value) return true;
-    const status = soloRpc.piStatus.value;
-    if (status === "error" || status === "stopped") return false;
-    await new Promise((resolve) => window.setTimeout(resolve, 100));
-  }
-  return soloRpc.isConnected.value;
-}
-
-/** 切前台到单人。团队运行环境停下，圆桌记录/未决项/交付物都留在盘上。 */
-async function leaveTeamMode(): Promise<boolean> {
-  const location = projectStore.currentProject;
-  if (!location) {
-    alert("移交前需要先打开项目目录");
-    return false;
-  }
-  const switched = await teamStore.toggleTeamMode(location);
-  if (!switched) {
-    alert(`切换到单人模式失败：${teamStore.lastError || "未知错误"}`);
-    return false;
-  }
-  if (!(await waitForSingleReady())) {
-    alert("单人运行环境未就绪，移交已中止。");
-    return false;
-  }
-  return true;
-}
-
-/**
- * 移交一版交付物（FR-12 / H15）：只走既有出口，绑定一版具体交付物。
- * solo → 新建单人会话，把该版 Markdown 当第一条用户消息；
- * plan → 既有 enter_planning，字段名是 `requestText`。
- * PlanController / AgentTask 不变。
- */
-async function runHandoff(target: "solo" | "plan"): Promise<void> {
-  if (handoffBusy.value) return;
-  const version = resolveHandoffVersion();
-  if (version === null) {
-    alert("还没有可移交的交付物版本：先「整理」出一版（整理完成后才可移交）。");
-    return;
-  }
-  handoffBusy.value = true;
-  try {
-    const payload = await teamStore.buildHandoff(version.id, target);
-    if (payload === null) {
-      alert(`生成移交失败：${teamStore.lastError || "未知错误"}`);
-      return;
-    }
-    const text = payload.text;
-    if (!(await leaveTeamMode())) return;
-
-    if (target === "plan") {
-      const result = await planStore.enterPlanning({ requestText: text, source: "configured" });
-      if (!result.success) {
-        alert(`进入规划失败：${result.error || "未知错误"}`);
-      }
-      return;
-    }
-
-    const created = await soloRpc.newSession();
-    if (!created || created.cancelled) {
-      alert(`新建单人会话失败：${soloRpc.lastError.value || "未知错误"}`);
-      return;
-    }
-    sessionStore.clearSession();
-    // 新会话文件不在上一次 listSessions 的结果里：先列表再定位当前会话。
-    await projectStore.listSessions();
-    projectStore.syncCurrentSession(
-      soloRpc.sessionState.value?.sessionFile,
-      soloRpc.sessionState.value?.sessionId,
-    );
-    const blockId = sessionStore.appendOptimisticUserMessage(text);
-    try {
-      await soloRpc.sendCommandAsync({ type: "prompt", message: text });
-    } catch (err) {
-      sessionStore.failOptimisticUserMessage(blockId, sendErrorMessage(err));
-      alert(`移交消息发送失败：${sendErrorMessage(err)}`);
-    }
-  } finally {
-    handoffBusy.value = false;
-  }
-}
-
 async function exportHtml(): Promise<void> {
   try {
     const result = await rpc.exportHtml();
@@ -839,20 +576,13 @@ async function exportJsonl(): Promise<void> {
 }
 
 async function handleFork(entryId: string, label?: string): Promise<void> {
-  const mode = teamStore.teamMode;
   try {
     const result = await rpc.forkSession(entryId, "before", label);
-    // forkSession returns null on failure (it does not throw) and records the
-    // cause in rpc.lastError. Without this check a failed fork would silently
-    // close the dialog, clear the session display, and reload the unchanged
-    // current session, leaving the user with no actionable feedback. Keep the
-    // dialog open and surface the error so the user can retry or cancel.
     if (!result) {
       alert(`创建分支失败：${rpc.lastError.value || "未知错误"}`);
       return;
     }
     if (result.cancelled) return;
-    if (teamStore.teamMode !== mode) return;
     showForkDialog.value = false;
     sessionStore.clearSession();
     await rpc.getMessages().then((msgs: unknown) => {
@@ -861,19 +591,11 @@ async function handleFork(entryId: string, label?: string): Promise<void> {
       }
     });
     await rpc.refreshState();
-    if (mode) {
-      await projectStore.listTeamLeaderSessions();
-      projectStore.syncCurrentTeamSession(
-        rpc.sessionState.value?.sessionFile,
-        rpc.sessionState.value?.sessionId,
-      );
-    } else {
-      await projectStore.listSessions();
-      projectStore.syncCurrentSession(
-        rpc.sessionState.value?.sessionFile,
-        rpc.sessionState.value?.sessionId
-      );
-    }
+    await projectStore.listSessions();
+    projectStore.syncCurrentSession(
+      rpc.sessionState.value?.sessionFile,
+      rpc.sessionState.value?.sessionId,
+    );
   } catch (err) {
     console.error("[CenterPanel] Fork failed:", err);
   }
@@ -942,8 +664,38 @@ function removeAttachment(path: string): void {
 async function pickFiles(): Promise<void> {
   try {
     const paths = await window.pixApi.selectChatFiles();
-    addAttachmentPaths(paths);
-    textareaRef.value?.focus();
+    if (paths.length > 0) {
+      addAttachmentPaths(paths);
+      textareaRef.value?.focus();
+      return;
+    }
+    // Browser fallback: <input type=file> + upload to backend.
+    const input = document.createElement("input");
+    input.type = "file";
+    input.multiple = true;
+    input.onchange = () => {
+      void (async () => {
+        const files = Array.from(input.files ?? []);
+        const uploaded: string[] = [];
+        const upload = (window.pixApi as { uploadAttachment?: (f: File) => Promise<string> }).uploadAttachment;
+        for (const file of files) {
+          if (file.type.startsWith("image/")) {
+            await addImageFiles([file]);
+            continue;
+          }
+          if (upload) {
+            try {
+              uploaded.push(await upload(file));
+            } catch (err) {
+              console.error("[CenterPanel] upload failed", err);
+            }
+          }
+        }
+        if (uploaded.length > 0) addAttachmentPaths(uploaded);
+        textareaRef.value?.focus();
+      })();
+    };
+    input.click();
   } catch (err) {
     console.error("[CenterPanel] Select files failed:", err);
   }
@@ -1022,12 +774,27 @@ function handleDrop(e: DragEvent): void {
   const imageFiles = files.filter((file) => file.type.startsWith("image/"));
   const nonImageFiles = files.filter((file) => !file.type.startsWith("image/"));
 
-  // Handle non-image files via file paths
+  // Handle non-image files: upload to backend (web) or use desktop paths.
   if (nonImageFiles.length > 0) {
-    const paths = nonImageFiles
-      .map((file) => window.pixApi.getPathForFile(file))
-      .filter((path) => path.length > 0);
-    addAttachmentPaths(paths);
+    void (async () => {
+      const paths: string[] = [];
+      for (const file of nonImageFiles) {
+        const direct = window.pixApi.getPathForFile(file);
+        if (direct) {
+          paths.push(direct);
+          continue;
+        }
+        const upload = (window.pixApi as { uploadAttachment?: (f: File) => Promise<string> }).uploadAttachment;
+        if (upload) {
+          try {
+            paths.push(await upload(file));
+          } catch (err) {
+            console.error("[CenterPanel] upload failed", err);
+          }
+        }
+      }
+      if (paths.length > 0) addAttachmentPaths(paths);
+    })();
   }
 
   // Handle image files via base64
@@ -1067,7 +834,7 @@ async function sendMessage(): Promise<void> {
   // /btw 侧问拦截（仅 solo 模式，大小写敏感；团队模式下按普通文本走既有路径）：
   // 命中则清空输入框与附件，不进入主消息通道（不 appendOptimisticUserMessage、
   // 不发送 prompt）。
-  if (!teamStore.teamMode && /^\/btw(\s|$)/.test(text)) {
+  if (/^\/btw(\s|$)/.test(text)) {
     composerStore.clearDraft();
     if (textareaRef.value) {
       textareaRef.value.style.height = "auto";
@@ -1179,8 +946,7 @@ function autoResize(): void {
   }
 }
 
-// New-session onboarding (solo composer only — the team surface has its own
-// composer and its own empty state inside the roundtable).
+// New-session onboarding hints for the composer.
 const onboardingHints = [
   { icon: "mdi-code-braces", label: "开发功能", prompt: "实现一个范围明确的功能，并通过测试进行验证。" },
   { icon: "mdi-bug-outline", label: "修复问题", prompt: "查明这个问题的原因，完成修复并说明改动。" },
@@ -1198,10 +964,10 @@ function sendQuickStart(prompt: string): void {
 <template>
   <div class="center-panel" @keydown="handleSelectorKey">
     <!-- TopBar -->
-    <WindowTitlebar class="center-topbar" :reserve-window-controls="reserveWindowControls">
+    <div class="center-topbar">
       <div class="topbar-left">
         <button class="panel-toggle" aria-label="切换会话列表" :aria-expanded="leftOpen" @click="emit('toggle-left')"><v-icon icon="mdi-dock-left" size="18" /></button>
-        <span class="topbar-brand">{{ teamStore.teamMode ? "圆桌讨论" : "Agent 对话" }}</span>
+        <span class="topbar-brand">Agent 对话</span>
         <template v-if="projectName">
           <span class="topbar-sep">&rsaquo;</span>
           <span class="topbar-path">{{ projectName }}</span>
@@ -1225,51 +991,6 @@ function sendQuickStart(prompt: string): void {
 
       <div class="topbar-right">
         <!-- 移交：绑定最新一版可移交交付物，切前台到 solo 后交出（FR-12 / H15）。 -->
-        <v-menu v-if="teamStore.teamMode" location="bottom end">
-          <template #activator="{ props: menuProps }">
-            <button
-              class="topbar-action handoff-action"
-              type="button"
-              :disabled="handoffBusy"
-              title="把交付物交给单人会话或规划（绑定一版具体交付物）"
-              v-bind="menuProps"
-            >
-              <v-icon icon="mdi-export-variant" size="13" />
-              <span>{{ handoffBusy ? "移交中..." : "移交" }}</span>
-            </button>
-          </template>
-          <v-list density="compact">
-            <v-list-item title="新建单人会话" subtitle="把交付物作为第一条消息" @click="runHandoff('solo')" />
-            <v-list-item title="进入规划" subtitle="作为规划请求文本" @click="runHandoff('plan')" />
-          </v-list>
-        </v-menu>
-        <div v-if="canUseTeamMode" class="workspace-mode-toggle" role="group" aria-label="工作区模式">
-          <button
-            class="workspace-mode-option"
-            :class="{ active: !teamStore.teamMode }"
-            type="button"
-            title="单人工作区"
-            :disabled="teamStore.isLoading"
-            @click="setWorkspaceMode('solo')"
-          >
-            <v-icon icon="mdi-account-outline" size="14" />
-            <span>单人</span>
-          </button>
-          <button
-            class="workspace-mode-option"
-            :class="{ active: teamStore.teamMode }"
-            type="button"
-            title="团队工作区"
-            :disabled="teamStore.isLoading"
-            @click="setWorkspaceMode('team')"
-          >
-            <v-icon icon="mdi-account-group-outline" size="14" />
-            <span>团队</span>
-            <span v-if="teamStore.pendingProtocolCount > 0" class="team-tab-badge">
-              {{ teamStore.pendingProtocolCount }}
-            </span>
-          </button>
-        </div>
         <v-menu v-model="showExecutionModeMenu" location="bottom end" :close-on-content-click="false">
           <template #activator="{ props: menuProps }">
             <button
@@ -1308,27 +1029,21 @@ function sendQuickStart(prompt: string): void {
         </v-menu>
         <button class="panel-toggle" aria-label="切换上下文面板" :aria-expanded="rightOpen" @click="emit('toggle-right')"><v-icon icon="mdi-dock-right" size="18" /></button>
       </div>
-    </WindowTitlebar>
+    </div>
 
       <nav class="workspace-toolbar" aria-label="会话视图">
         <button
           class="view-tab"
-          :class="{ active: !agentTaskStore.centerOpen && sessionViewMode === 'session' }"
+          :class="{ active: sessionViewMode === 'session' }"
           @click="switchSessionView('session')"
         >会话</button>
         <button
           class="view-tab"
-          :class="{ active: !agentTaskStore.centerOpen && sessionViewMode === 'tree' }"
+          :class="{ active: sessionViewMode === 'tree' }"
           @click="switchSessionView('tree')"
         >分支树</button>
-        <button
-          class="view-tab"
-          :class="{ active: agentTaskStore.centerOpen }"
-          @click="agentTaskStore.openTaskCenter()"
-        >任务</button>
         <button class="topbar-action create-branch-action" @click="showForkDialog = true">创建分支</button>
-        <!-- 导出走 host 会话（solo）；圆桌的记录导出在交付物面板里。 -->
-        <v-menu v-if="!teamStore.teamMode" v-model="showExportMenu" :close-on-content-click="true" location="bottom end">
+        <v-menu v-model="showExportMenu" :close-on-content-click="true" location="bottom end">
           <template #activator="{ props: menuProps }">
             <button class="topbar-action" v-bind="menuProps">导出</button>
           </template>
@@ -1339,30 +1054,8 @@ function sendQuickStart(prompt: string): void {
         </v-menu>
       </nav>
 
-    <!-- 任务中心:顶层渲染于 team/solo 两分支之上(假设 6:team 模式同样生效);
-         打开前记住会话视图模式,关闭后回打开前视图(假设 5 期间隐藏 composer 与
-         会话区,计划卡随 session-pane 一并隐藏)。 -->
-    <TaskCenterView v-if="agentTaskStore.centerOpen" :session-names="agentTaskSessionNames" />
-
-    <!-- Team mode: the roundtable itself is the main surface (seat strip +
-         timeline + attention + composer). There is no leader conversation pane
-         and no SessionView here — the host runtime is not a discussion
-         participant. -->
-    <template v-else-if="teamStore.teamMode">
-      <!-- Sticky seat strip -->
-      <WorkerStatusBar />
-
-      <div class="team-middle">
-        <TeamDashboard v-if="sessionViewMode === 'session'" />
-        <!-- The host runtime session is not the discussion tree; SessionTreeView
-             renders that notice for itself in team mode. -->
-        <SessionTreeView v-else />
-      </div>
-    </template>
-
     <!-- Session content (normal mode) -->
-    <template v-else>
-      <div class="session-pane">
+    <div class="session-pane">
         <div class="session-content" ref="contentArea" @scroll="handleContentScroll">
           <div class="conversation-inner" :class="{ 'conversation-empty': isEmptySession && sessionViewMode === 'session', 'conversation-tree': sessionViewMode === 'tree' }">
           <header v-if="!isEmptySession && sessionViewMode === 'session'" class="conversation-heading">
@@ -1396,19 +1089,15 @@ function sendQuickStart(prompt: string): void {
           <SessionView v-if="sessionViewMode === 'session'" ref="sessionViewRef" :blocks="sessionStore.displayBlocks.value" :active-retry-block-id="activeRetryBlockId" windowed @retry="retryLastTurn" @cancel="cancelRetry" />
           <SessionTreeView v-else />
           </div>
-          <!-- PlanCard 随内容滚动（Stage A）：session-content 内、SessionView 之后，
-               不再是消息区与 composer 之间的固定夹层。控制器初始快照的 phase
-               "cancelled" 且无 plan 是未进入过规划的哨兵，仅该情况隐藏；真正
-               取消过的计划仍渲染。任务中心打开时整个 session-pane 不渲染（假设 5）。 -->
           <div
-            v-if="!agentTaskStore.centerOpen && soloPlanPhase != null && !(soloPlanPhase === 'cancelled' && soloPlan == null)"
+            v-if="soloPlanPhase != null && !(soloPlanPhase === 'cancelled' && soloPlan == null)"
             ref="planCardRoot"
             class="session-plan-card"
           >
             <PlanCard />
           </div>
         </div>
-        <!-- 浮动导航（TeamTimeline 同款 absolute 定位）：距顶/距底超过阈值时出现。 -->
+        <!-- 浮动导航：距顶/距底超过阈值时出现。 -->
         <button
           v-if="sessionViewMode === 'session' && !isNearTop"
           type="button"
@@ -1430,21 +1119,9 @@ function sendQuickStart(prompt: string): void {
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
         </button>
       </div>
-    </template>
 
-    <!-- Composer 容器在 solo 常驻（与 TaskCenterView 同级的持久层）：
-         输入区只在任务中心关闭时渲染（任务中心为完整中心视图），但容器
-         保持挂载，让电脑操控活动条（唯一 UI 停止入口）在任务中心
-         打开时仍可见可用。团队模式的输入是圆桌的 RoundtableComposer，它走
-         TeamCommand，绝不经过 host 会话的 prompt。 -->
-    <div v-if="!teamStore.teamMode" class="center-composer" :class="{ 'requests-only': agentTaskStore.centerOpen }">
-      <TeamProtocolPanel v-if="teamStore.pendingProtocolCount > 0" />
-      <!-- 电脑操控活动条：composer 上方，
-           会话开启且持有租约/有活动时自显示（可见性在组件内判定，
-           非活动时渲染为空，故容器常驻不产生视觉占位）。 -->
-      <ComputerUseActivityBar />
+    <div class="center-composer">
       <div
-        v-if="!agentTaskStore.centerOpen"
         class="composer-inner"
         :class="{ 'dragging-files': isDraggingFiles }"
         @dragenter="handleDragEnter"
@@ -1452,17 +1129,6 @@ function sendQuickStart(prompt: string): void {
         @dragleave="handleDragLeave"
         @drop="handleDrop"
       >
-        <!-- 后台任务提示条（R4c）：solo 空闲 + 当前会话有活跃后台任务时显示，点击打开任务中心 -->
-        <button
-          v-if="backgroundTaskCount > 0"
-          type="button"
-          class="bg-task-strip"
-          data-test="bg-task-strip"
-          @click="agentTaskStore.openTaskCenter()"
-        >
-          {{ backgroundTaskCount }} 个后台任务运行中 · 查看
-        </button>
-
         <CommandPalette
           v-if="showCommandPalette"
           :search="searchQuery"
@@ -1552,14 +1218,13 @@ function sendQuickStart(prompt: string): void {
         <div v-if="!pendingUserInput" class="composer-controls">
           <div class="composer-left">
             <PlanModeToggle
-              v-if="!pendingUserInput && !teamStore.teamMode"
+              v-if="!pendingUserInput"
               class="plan-toggle-in-composer"
               :armed="planArmed"
               :disabled="planToggleDisabled"
               :disable-reason="planToggleDisableReason"
               @update:armed="planArmed = $event"
             />
-            <ComputerUseToggle />
             <button
               class="composer-icon-btn"
               @click="pickFiles"
@@ -1652,24 +1317,11 @@ function sendQuickStart(prompt: string): void {
           </div>
         </div>
       </div>
-      <p v-if="!agentTaskStore.centerOpen && !pendingUserInput" class="composer-help">Enter 发送 · Shift + Enter 换行</p>
+      <p v-if="!pendingUserInput" class="composer-help">Enter 发送 · Shift + Enter 换行</p>
     </div>
 
     <ForkDialog v-if="showForkDialog" @close="showForkDialog = false" @fork="handleFork" />
 
-    <v-dialog v-model="showSwitchToSoloConfirmDialog" max-width="400">
-      <v-card class="confirm-dialog-card">
-        <div class="confirm-dialog-title">切换到单人模式</div>
-        <div class="confirm-dialog-text">
-          切换后团队运行环境会停下（<strong>{{ teamStore.teamName || "当前圆桌" }}</strong> 这一场不会解散）：时间线、未决项与交付物都保留在盘上，随时可以回到团队继续。确定继续？
-        </div>
-        <v-card-actions class="confirm-dialog-actions">
-          <v-spacer />
-          <v-btn variant="text" @click="showSwitchToSoloConfirmDialog = false">取消</v-btn>
-          <v-btn color="primary" variant="tonal" @click="confirmSwitchToSolo">切换到单人</v-btn>
-        </v-card-actions>
-      </v-card>
-    </v-dialog>
   </div>
 </template>
 
@@ -1822,22 +1474,6 @@ function sendQuickStart(prompt: string): void {
   color: var(--pix-accent); border-bottom-color: var(--pix-accent); font-weight: 500;
 }
 
-.team-tab-badge {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 15px;
-  height: 15px;
-  margin-left: 4px;
-  padding: 0 4px;
-  border-radius: 8px;
-  background: var(--pix-error);
-  color: #ffffff;
-  font-size: 10px;
-  font-weight: var(--pix-weight-semibold);
-  line-height: 1;
-  vertical-align: 1px;
-}
 
 .topbar-action {
   padding: 5px 10px;
@@ -1854,22 +1490,6 @@ function sendQuickStart(prompt: string): void {
   color: var(--pix-text-primary);
 }
 
-/* 移交：圆桌顶栏入口，与导出/创建分支同级（安静蓝反馈、无边框）。 */
-.handoff-action {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-}
-
-.handoff-action:disabled {
-  color: var(--pix-text-muted);
-  cursor: not-allowed;
-}
-
-.handoff-action:disabled:hover {
-  background: transparent;
-  color: var(--pix-text-muted);
-}
 
 .topbar-right {
   display: flex;
@@ -1880,34 +1500,6 @@ function sendQuickStart(prompt: string): void {
   -webkit-app-region: no-drag;
 }
 
-.workspace-mode-toggle {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  padding: 2px;
-  border: 1px solid var(--pix-border-subtle);
-  border-radius: var(--pix-radius-lg);
-  background: var(--pix-bg-hover);
-}
-
-.workspace-mode-option {
-  display: inline-flex; align-items: center; justify-content: center; gap: 5px; min-height: 28px; padding: 3px 7px; border-radius: 5px; font-size: 14px; color: var(--pix-text-primary);
-}
-
-.workspace-mode-option:hover:not(:disabled) {
-  color: var(--pix-text-primary);
-}
-
-.workspace-mode-option.active {
-  color: var(--pix-accent);
-  background: #ffffff;
-  box-shadow: var(--pix-shadow-xs);
-}
-
-.workspace-mode-option:disabled {
-  opacity: 0.55;
-  cursor: wait;
-}
 
 .execution-mode-select {
   display: inline-flex; align-items: center; gap: 5px; padding: 5px; border-radius: 6px; color: var(--pix-text-primary); font-size: 14px; white-space: nowrap;
@@ -2014,20 +1606,6 @@ function sendQuickStart(prompt: string): void {
   line-height: 1.35;
 }
 
-/* Team mode layout: 圆桌主表面独占中心区（席位条在其上方）。 */
-.team-middle {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
-  overflow: hidden;
-  background: var(--pix-bg-content);
-}
-
-.team-middle > * {
-  flex: 1;
-  min-height: 0;
-}
 
 @media (max-width: 1100px) {
   .center-topbar {
@@ -2593,8 +2171,6 @@ function sendQuickStart(prompt: string): void {
 @container center-panel (max-width: 450px) {
   .topbar-brand { display: none; }
   .topbar-right { gap: 6px; }
-  .workspace-mode-option > span:not(.team-tab-badge) { display: none; }
-  .workspace-mode-option { width: 28px; padding: 3px; }
   .model-btn { max-width: 125px; }
   .thinking-btn { max-width: 100px; }
 }

@@ -1,24 +1,23 @@
-import { computed } from "vue";
+import { storeToRefs } from "pinia";
 import { useSessionStore } from "../stores/session-store";
 import type { AgentMessage } from "@/types/rpc";
 
 /**
- * The workspace's session conversation store.
+ * The workspace's solo session conversation store.
  *
- * This is the **solo** conversation: the host SessionBridge that used to back
- * team mode is not a discussion participant any more (dev plan §9), so it is
- * never selected here. In team mode the discussion surface is the roundtable
- * (`useTeamStore()`: timeline + attention + deliverables) — this composable
- * keeps serving the solo pane and the BottomBar-style input only.
+ * Uses storeToRefs so in-place DisplayBlock mutations from the assembler
+ * stay reactive (a computed(() => store.displayBlocks) would return the
+ * same array reference and skip notifying dependents).
  */
 export function useWorkspaceSessionStore() {
   const store = useSessionStore();
+  const { displayBlocks, isStreaming, errorMessage, lastRetryableError } = storeToRefs(store);
 
   return {
-    displayBlocks: computed(() => store.displayBlocks),
-    isStreaming: computed(() => store.isStreaming),
-    errorMessage: computed(() => store.errorMessage),
-    lastRetryableError: computed(() => store.lastRetryableError),
+    displayBlocks,
+    isStreaming,
+    errorMessage,
+    lastRetryableError,
     appendOptimisticUserMessage: (
       text: string,
       filePaths?: string[],

@@ -53,7 +53,7 @@ const PlanStepDraftSchema = Type.Object({
   files: Type.Optional(Type.Array(PlanStepFileSchema)),
   scopeNote: Type.Optional(Type.String()),
   expectedCommands: Type.Optional(Type.Array(Type.String())),
-  executionTarget: StringEnum(["parent", "subagent_foreground", "subagent_background"] as const),
+  executionTarget: StringEnum(["parent"] as const),
   risk: StringEnum(["low", "medium", "high"] as const),
   riskReason: Type.String(),
   effort: StringEnum(["small", "medium", "large"] as const),

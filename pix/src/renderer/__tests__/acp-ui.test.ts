@@ -3,7 +3,7 @@
  *
  * Settings switch is independent of auto-compact; RightPanel hides the old
  * compact button when acp.enabled; CenterPanel shows an empty-session ACP
- * toggle (including team empty state), readonly when locked.
+ * toggle, readonly when locked.
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -13,7 +13,6 @@ import { components as vuetifyComponents, createVuetify, directives as vuetifyDi
 import type { PixApi } from "../../main/preload";
 import type { GuiSettings, ModelInfo } from "@shared/types.js";
 import { useSettingsStore } from "../stores/settings-store";
-import { computerUseApiMocks } from "./helpers/computer-use-fixtures";
 import SettingsPage from "../pages/SettingsPage.vue";
 import RightPanel from "../components/layout/RightPanel.vue";
 import CenterPanel from "../components/layout/CenterPanel.vue";
@@ -80,26 +79,12 @@ const projectStoreMock = vi.hoisted(() => ({
   state: {
     currentProject: { value: null as { name?: string } | null },
     currentSession: { value: null },
-    currentTeamSession: { value: null },
     sessions: { value: [] as Array<{ id: string; name?: string }> },
     listSessions: vi.fn().mockResolvedValue(undefined),
     syncCurrentSession: vi.fn(),
-    listTeamLeaderSessions: vi.fn().mockResolvedValue(undefined),
-    syncCurrentTeamSession: vi.fn(),
   },
 }));
 
-const teamStoreMock = vi.hoisted(() => ({
-  state: {
-    teamMode: { value: false },
-    isTeamActive: { value: false },
-    isLoading: { value: false },
-    pendingProtocolCount: { value: 0 },
-    teamName: { value: null as string | null },
-    lastError: { value: null as string | null },
-    toggleTeamMode: vi.fn().mockResolvedValue(true),
-  },
-}));
 
 const planStoreMock = vi.hoisted(() => ({
   state: {
@@ -159,26 +144,12 @@ vi.mock("../stores/project-store", () => ({
   useProjectStore: () => ({
     currentProject: projectStoreMock.state.currentProject.value,
     currentSession: projectStoreMock.state.currentSession.value,
-    currentTeamSession: projectStoreMock.state.currentTeamSession.value,
     sessions: projectStoreMock.state.sessions.value,
     listSessions: projectStoreMock.state.listSessions,
     syncCurrentSession: projectStoreMock.state.syncCurrentSession,
-    listTeamLeaderSessions: projectStoreMock.state.listTeamLeaderSessions,
-    syncCurrentTeamSession: projectStoreMock.state.syncCurrentTeamSession,
   }),
 }));
 
-vi.mock("../stores/team-store", () => ({
-  useTeamStore: () => ({
-    teamMode: teamStoreMock.state.teamMode.value,
-    isTeamActive: teamStoreMock.state.isTeamActive.value,
-    isLoading: teamStoreMock.state.isLoading.value,
-    pendingProtocolCount: teamStoreMock.state.pendingProtocolCount.value,
-    teamName: teamStoreMock.state.teamName.value,
-    lastError: teamStoreMock.state.lastError.value,
-    toggleTeamMode: teamStoreMock.state.toggleTeamMode,
-  }),
-}));
 
 vi.mock("../stores/plan-store", () => ({
   usePlanStore: () => ({
@@ -189,11 +160,6 @@ vi.mock("../stores/plan-store", () => ({
   }),
 }));
 
-vi.mock("../stores/workflow-store", () => ({
-  useWorkflowStore: () => ({
-    subscribeToEvents: vi.fn(() => () => {}),
-  }),
-}));
 
 vi.mock("vue-router", () => ({
   useRoute: () => ({ query: {} }),
@@ -216,18 +182,10 @@ function installPixApiMock(settings: Partial<GuiSettings> = {}): void {
   window.pixApi = {
     getSettings: getSettingsMock,
     setSettings: setSettingsMock,
-    listWslDistros: vi.fn().mockResolvedValue({ distros: [], diagnostic: null }),
-    sendAgentTaskCommand: vi.fn().mockResolvedValue({ success: true }),
-    onAgentTaskEvent: vi.fn(() => () => {}),
-    onAgentTaskInputRequest: vi.fn(() => () => {}),
     sendPlanCommand: vi.fn().mockResolvedValue({ success: true }),
     onPlanEvent: vi.fn(() => () => {}),
-    sendWorkflowCommand: vi.fn().mockResolvedValue({ success: true, data: [] }),
-    onWorkflowEvent: vi.fn(() => () => {}),
     sendTodoCommand: vi.fn().mockResolvedValue({ success: true }),
     onTodoEvent: vi.fn(() => () => {}),
-    // CenterPanel 挂载 ComputerUseToggle/ActivityBar → store.start() 走的 computer-use IPC 表面。
-    ...computerUseApiMocks(),
     selectChatFiles: vi.fn().mockResolvedValue([]),
   } as unknown as PixApi;
 }
@@ -257,9 +215,7 @@ beforeEach(() => {
   sessionMock.state.lastRetryableError.value = null;
   projectStoreMock.state.currentProject.value = null;
   projectStoreMock.state.currentSession.value = null;
-  projectStoreMock.state.currentTeamSession.value = null;
   projectStoreMock.state.sessions.value = [];
-  teamStoreMock.state.teamMode.value = false;
   planStoreMock.state.planPhase = null;
   planStoreMock.state.currentPlan = null;
   installPixApiMock();
@@ -354,7 +310,6 @@ describe("RightPanel ACP compact gate", () => {
         plugins: [pinia, vuetify],
         stubs: {
           TokenStats: true,
-          TeamProtocolPanel: true,
         },
       },
     });
@@ -402,8 +357,6 @@ describe("CenterPanel empty-session ACP toggle", () => {
           ThinkingSelector: true,
           ClarificationCard: true,
           ClarificationChip: true,
-          TeamDashboard: true,
-          WorkerStatusBar: true,
           PlanModeToggle: true,
           PlanPanel: true,
         },
@@ -443,24 +396,7 @@ describe("CenterPanel empty-session ACP toggle", () => {
     expect(w.find('[data-test="acp-session-toggle"]').exists()).toBe(false);
   });
 
-  it("does not render the host composer (or its toggle) in team mode", async () => {
-    teamStoreMock.state.teamMode.value = true;
-    sessionMock.state.displayBlocks.value = [];
-    rpcMock.state.isConnected.value = true;
-    rpcMock.state.sessionState.value = { acp: { enabled: false, locked: false } };
-    const w = mountCenterPanel();
-    await flushPromises();
-
-    // 团队模式的主表面是圆桌(席位条 + TeamDashboard/TeamTimeline + 注意力面),
-    // 没有负责人对话区；host composer（.center-composer，v-if 里 `!teamMode` 是它
-    // 唯一的团队侧开关）与它的 ACP 开关都只属于 solo 会话。把 solo composer 加回
-    // team 分支，这条断言就会红（下面的 solo 用例先钉住这个标记确实存在）。
-    expect(w.find(".center-composer").exists()).toBe(false);
-    expect(w.find(".team-middle").exists()).toBe(true);
-    expect(w.find('[data-test="acp-session-toggle"]').exists()).toBe(false);
-  });
-
-  it("renders the host composer in solo mode (the marker the team case denies)", async () => {
+  it("renders the host composer in solo mode", async () => {
     sessionMock.state.displayBlocks.value = [];
     rpcMock.state.isConnected.value = true;
     rpcMock.state.sessionState.value = { acp: { enabled: false, locked: false } };

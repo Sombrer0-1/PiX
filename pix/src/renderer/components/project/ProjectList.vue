@@ -2,10 +2,7 @@
 /**
  * ProjectList - Recent projects list
  *
- * Used on the home page and for project switching. Shows the project
- * environment (Windows / WSL2 + distro) alongside the logical path; the
- * `select` event carries the full ProjectInfo (a ProjectLocation) so callers
- * never have to re-guess the environment from a string.
+ * Used on the home page and for project switching.
  */
 import { computed } from "vue";
 import type { ProjectInfo, ProjectEnvironment } from "@/types/session";
@@ -28,8 +25,8 @@ const items = computed(() =>
   })),
 );
 
-function envLabel(env: ProjectEnvironment): string {
-  return env.kind === "wsl" ? `WSL2 · ${env.distro}` : "Windows";
+function envLabel(_env: ProjectEnvironment): string {
+  return "本地";
 }
 
 function projectKey(project: ProjectInfo): string {
@@ -60,7 +57,7 @@ function formatDate(timestamp: number): string {
       <div class="project-info">
         <div class="project-name-row">
           <span class="project-name">{{ project.name }}</span>
-          <span class="project-env" :class="{ 'env-wsl': project.environment.kind === 'wsl' }">{{ envLabel }}</span>
+          <span class="project-env">{{ envLabel }}</span>
         </div>
         <div class="project-path">{{ project.path }}</div>
         <div class="project-meta">
@@ -161,10 +158,6 @@ function formatDate(timestamp: number): string {
   background: var(--pix-bg-hover);
 }
 
-.project-env.env-wsl {
-  color: var(--pix-text-inverse);
-  background: linear-gradient(135deg, #7567f5 0%, #5142df 100%);
-}
 
 .project-path {
   font-family: var(--pix-font-mono);

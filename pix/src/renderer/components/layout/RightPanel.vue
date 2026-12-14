@@ -6,32 +6,15 @@ import { computed, ref, onMounted, onUnmounted, watch } from "vue";
 import { useRouter } from "vue-router";
 import { useWorkspaceRpc } from "../../composables/useWorkspaceRpc";
 import { useProjectStore } from "../../stores/project-store";
-import { useTeamStore } from "../../stores/team-store";
 import { useTodoStore } from "../../stores/todo-store";
-import AgentTaskLauncher from "../agent-task/AgentTaskLauncher.vue";
 import TokenStats from "../status/TokenStats.vue";
-import GitWorkdirCard from "../git/GitWorkdirCard.vue";
 import TodoCard from "../todo/TodoCard.vue";
-import WindowTitlebar from "./WindowTitlebar.vue";
 import type { McpServerInfo } from "../../../shared/types";
 
 const rpc = useWorkspaceRpc();
 const projectStore = useProjectStore();
-const teamStore = useTeamStore();
 const todoStore = useTodoStore();
 
-// ---- Agent tasks ----
-/** WSL 项目隐藏 Shell 后台任务卡片；AgentTask 入口保留（1.4.1 §5.4）。 */
-const isWsl = computed(() => rpc.executionEnvironment.value?.kind === "wsl");
-/** team 模式下 agent-task 挂在 host 运行时会话上，来源名取团队会话列表。 */
-const agentTaskSessionNames = computed(() => {
-  const names: Record<string, string> = {};
-  const sessions = teamStore.teamMode ? projectStore.teamSessions : projectStore.sessions;
-  for (const session of sessions) {
-    if (session.name) names[session.id] = session.name;
-  }
-  return names;
-});
 
 // Compaction state
 const isCompacting = computed(() => rpc.sessionState.value?.isCompacting ?? false);
@@ -102,10 +85,10 @@ const backgroundTasks = ref<BackgroundTask[]>([]);
 let bgTaskTimer: ReturnType<typeof setInterval> | undefined;
 
 async function refreshBackgroundTasks(): Promise<void> {
-  const mode = teamStore.teamMode;
+  const mode = false;
   try {
     const tasks = await rpc.getBackgroundTasks();
-    if (teamStore.teamMode === mode) backgroundTasks.value = tasks;
+    if (false === mode) backgroundTasks.value = tasks;
   } catch { /* session not ready */ }
 }
 
@@ -133,10 +116,10 @@ function truncateBgCommand(cmd: string, maxLen = 50): string {
 }
 
 async function stopBackgroundTask(taskId: string): Promise<void> {
-  const mode = teamStore.teamMode;
+  const mode = false;
   try {
     await rpc.stopBackgroundTask(taskId);
-    if (teamStore.teamMode !== mode) return;
+    if (false !== mode) return;
     await refreshBackgroundTasks();
   } catch (err) {
     console.error("[RightPanel] Stop background task failed:", err);
@@ -151,12 +134,12 @@ const pendingMcpServers = computed(() =>
 );
 
 async function refreshMcp(): Promise<void> {
-  const mode = teamStore.teamMode;
+  const mode = false;
   try {
     const servers = await rpc.mcpGetServers();
-    if (teamStore.teamMode === mode) { mcpServers.value = servers; mcpError.value = ""; }
+    if (false === mode) { mcpServers.value = servers; mcpError.value = ""; }
   } catch {
-    if (teamStore.teamMode === mode) mcpError.value = "MCP 状态读取失败";
+    if (false === mode) mcpError.value = "MCP 状态读取失败";
   }
 }
 
@@ -188,7 +171,7 @@ watch(() => rpc.isConnected.value, (connected) => {
     backgroundTasks.value = [];
   }
 });
-watch(() => teamStore.teamMode, () => {
+watch(() => false, () => {
   mcpServers.value = [];
   backgroundTasks.value = [];
 });
@@ -196,23 +179,13 @@ watch(() => teamStore.teamMode, () => {
 
 <template>
   <div class="right-panel">
-    <WindowTitlebar class="context-header">上下文</WindowTitlebar>
+    <div class="context-header">上下文</div>
     <div class="context-cards">
-    <div v-if="teamStore.teamMode && teamStore.pendingProtocolCount > 0" class="info-card protocol-hint-card" data-test="team-protocol-hint">
-      <div class="card-title">协议与权限</div>
-      <div class="protocol-hint-text">圆桌中有 {{ teamStore.pendingProtocolCount }} 条待处理请求。</div>
-    </div>
-
-    <!-- Git workdir card (project-level status; replaces the former session
-         info cards in both solo and team modes). -->
-    <GitWorkdirCard />
-
-    <!-- 任务清单卡（R3）：模型经 todo_write 写入、只读展示；空清单隐藏，
-         完成收尾后保留"全部完成"摘要行直到下一次写入。卡片自订阅。 -->
-    <TodoCard v-if="todoStore.hasVisibleContent && !teamStore.teamMode" />
+    <!-- 任务清单卡：模型经 todo_write 写入、只读展示；空清单隐藏。 -->
+    <TodoCard v-if="todoStore.hasVisibleContent" />
 
     <!-- Goal card (normal mode only) -->
-    <div v-if="goal && !teamStore.teamMode" class="info-card">
+    <div v-if="goal" class="info-card">
       <div class="card-title">目标</div>
       <div class="goal-objective" :title="goal.objective">{{ goal.objective }}</div>
       <div class="info-rows compact">
@@ -231,14 +204,11 @@ watch(() => teamStore.teamMode, () => {
       </div>
     </div>
 
-    <!-- Token stats card. Team mode aggregates the roundtable (H17): per-seat
-         totals from team-store metrics, host runtime usage excluded; the
-         per-seat breakdown lives in the roundtable cost strip. -->
+    <!-- Token stats card for the current session. -->
     <div class="info-card">
       <div class="card-title-row">
         <span class="card-title">Token 用量</span>
-        <span v-if="teamStore.teamMode" class="card-scope-note">圆桌合计</span>
-        <span v-else-if="acpEnabled" class="acp-badge" data-test="acp-badge" title="主动压缩已启用">ACP</span>
+        <span v-if="acpEnabled" class="acp-badge" data-test="acp-badge" title="主动压缩已启用">ACP</span>
         <button
           v-else
           class="card-action-btn compact-btn"
@@ -294,8 +264,7 @@ watch(() => teamStore.teamMode, () => {
             <span class="mcp-server-name">{{ server.name }}</span>
             <span class="mcp-server-meta">失败</span>
           </div>
-          <!-- The concrete error (e.g. the WSL stdio-disabled message) is shown
-               inline, not folded into a generic startup failure. -->
+          <!-- The concrete error is shown inline, not folded into a generic startup failure. -->
           <div v-if="server.error" class="mcp-server-error">{{ server.error }}</div>
         </div>
         <div
@@ -311,19 +280,8 @@ watch(() => teamStore.teamMode, () => {
       </div>
     </div>
 
-    <!-- Agent tasks card (app-level tasks; above the Shell background card).
-         WSL projects hide the Shell background card below but keep this entry.
-         1.5 (P2): the panel is replaced by the launcher (status line + InputCard
-         + notification center, whose mount point moved inside the launcher). -->
-    <div class="info-card">
-      <div class="card-title-row">
-        <span class="card-title">Agent 任务</span>
-      </div>
-      <AgentTaskLauncher :session-names="agentTaskSessionNames" />
-    </div>
-
-    <!-- Background tasks card (hidden on WSL projects; the agent task entry above stays) -->
-    <div v-if="backgroundTasks.length > 0 && !isWsl" class="info-card">
+    <!-- Background shell tasks -->
+    <div v-if="backgroundTasks.length > 0" class="info-card">
       <div class="card-title-row">
         <span class="card-title">Shell 后台任务</span>
         <button
@@ -484,7 +442,6 @@ watch(() => teamStore.teamMode, () => {
   line-height: 1.4;
 }
 
-/* 团队模式：这张卡是圆桌合计，不是 host 会话用量。 */
 .card-scope-note,
 .protocol-hint-text {
   font-size: 13px;

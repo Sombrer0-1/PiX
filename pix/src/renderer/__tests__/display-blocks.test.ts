@@ -219,14 +219,6 @@ describe("live event folding", () => {
     expect(a.blocks[0]).toMatchObject({ provider: "p", modelId: "m", status: "success", imageCount: 2 });
   });
 
-  it("keeps legacy teammate notifications out of the main chat", () => {
-    const a = createDisplayBlockAssembler({ teamLeader: true });
-    const note = '<teammate-message from="coder" role="tester">\nchecked the tests\n</teammate-message>';
-    a.applyEvent(msgStart(makeMessage({ role: "user", content: note, timestamp: 5 })));
-    a.applyEvent(msgEnd(makeMessage({ role: "user", content: note, timestamp: 5 })));
-
-    expect(a.blocks).toEqual([]);
-  });
 
   it("does not expose streaming/api-error session state (assembler-local only)", () => {
     const a = createDisplayBlockAssembler();
@@ -437,36 +429,6 @@ describe("loadEntries", () => {
     }
   });
 
-  it("keeps the agent/workflow/ralph result shape on replay", () => {
-    const a = createDisplayBlockAssembler();
-    a.loadEntries([
-      {
-        type: "message", timestamp: "2026-01-01T00:00:00.000Z",
-        message: makeMessage({
-          role: "assistant",
-          content: [toolCallBlock("sub-1", "agent", { task: "x" })],
-          timestamp: 100,
-        }),
-      },
-      {
-        type: "message", timestamp: "2026-01-01T00:00:01.000Z",
-        message: makeMessage({
-          role: "toolResult",
-          toolCallId: "sub-1",
-          toolName: "agent",
-          content: [{ type: "text", text: "done" }],
-          details: { status: "completed" },
-          isError: false,
-          timestamp: 200,
-        }),
-      },
-    ]);
-    const ws = a.blocks.find((b) => b.type === "work-status");
-    expect(ws?.type).toBe("work-status");
-    if (ws && ws.type === "work-status") {
-      expect(ws.tools[0].result).toEqual({ content: [{ type: "text", text: "done" }], details: { status: "completed" } });
-    }
-  });
 
   it("keeps the edit/write result shape with details on replay (Stage D)", () => {
     const a = createDisplayBlockAssembler();
@@ -532,77 +494,6 @@ describe("loadEntries", () => {
         details: { added: 1, removed: 0 },
       });
       expect(ws.tools[2].result).toEqual([{ type: "text", text: "line1\nline2" }]);
-    }
-  });
-
-  it("keeps the computer_observe/computer_act result shape with details on replay", () => {
-    const a = createDisplayBlockAssembler();
-    a.loadEntries([
-      {
-        type: "message", timestamp: "2026-01-01T00:00:00.000Z",
-        message: makeMessage({
-          role: "assistant",
-          content: [
-            toolCallBlock("co-1", "computer_observe", { view: "window", pid: 7, window_id: 3 }),
-            toolCallBlock("ca-1", "computer_act", { action: "click", pid: 7, window_id: 3, x: 10, y: 20 }),
-          ],
-          timestamp: 100,
-        }),
-      },
-      {
-        type: "message", timestamp: "2026-01-01T00:00:01.000Z",
-        message: makeMessage({
-          role: "toolResult",
-          toolCallId: "co-1",
-          toolName: "computer_observe",
-          content: [{ type: "text", text: "window state" }],
-          details: {
-            kind: "observe",
-            view: "window",
-            target: { pid: 7, windowId: 3, frame: "window" },
-            screenshot: { width: 1280, height: 800, mimeType: "image/png", bytes: 212344 },
-            grant: "background",
-            durationMs: 120,
-            driverTool: "get_window_state",
-          },
-          isError: false,
-          timestamp: 200,
-        }),
-      },
-      {
-        type: "message", timestamp: "2026-01-01T00:00:02.000Z",
-        message: makeMessage({
-          role: "toolResult",
-          toolCallId: "ca-1",
-          toolName: "computer_act",
-          content: [{ type: "text", text: "clicked" }],
-          details: { kind: "act", action: "click", grant: "background", durationMs: 40, driverTool: "click" },
-          isError: false,
-          timestamp: 300,
-        }),
-      },
-    ]);
-    const ws = a.blocks.find((b) => b.type === "work-status");
-    expect(ws?.type).toBe("work-status");
-    if (ws && ws.type === "work-status") {
-      // Both computer-use tools keep the { content, details } shape on replay so
-      // ComputerToolDetails can draw from the persisted (base64-free) details.
-      expect(ws.tools[0].result).toEqual({
-        content: [{ type: "text", text: "window state" }],
-        details: {
-          kind: "observe",
-          view: "window",
-          target: { pid: 7, windowId: 3, frame: "window" },
-          screenshot: { width: 1280, height: 800, mimeType: "image/png", bytes: 212344 },
-          grant: "background",
-          durationMs: 120,
-          driverTool: "get_window_state",
-        },
-      });
-      expect(ws.tools[1].result).toEqual({
-        content: [{ type: "text", text: "clicked" }],
-        details: { kind: "act", action: "click", grant: "background", durationMs: 40, driverTool: "click" },
-      });
     }
   });
 });

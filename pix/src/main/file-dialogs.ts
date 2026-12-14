@@ -1,67 +1,31 @@
 /**
  * File Dialog Helpers
  *
- * v2: selectPiExecutable removed; direct AgentSession integration
- *     means no external pi binary to locate.
+ * Native Electron dialogs were removed with the desktop shell.
+ * These stubs keep the IPC surface; a later web UI can replace them
+ * with browser file inputs / server-side path APIs.
  */
-
-import { BrowserWindow, dialog } from "electron";
 
 /**
- * Open a native directory picker dialog.
+ * Open a directory picker. Unavailable without a desktop shell.
  */
-export async function selectProjectDirectory(parent: BrowserWindow): Promise<string | null> {
-  console.log("[file-dialogs] selectProjectDirectory called, parent window valid:", !parent.isDestroyed());
-  const result = await dialog.showOpenDialog(parent, {
-    title: "选择项目目录",
-    properties: ["openDirectory"],
-  });
-  console.log("[file-dialogs] dialog result:", { canceled: result.canceled, filePaths: result.filePaths });
-
-  if (result.canceled || result.filePaths.length === 0) {
-    console.log("[file-dialogs] dialog canceled or empty, returning null");
-    return null;
-  }
-
-  console.log("[file-dialogs] returning path:", result.filePaths[0]);
-  return result.filePaths[0];
+export async function selectProjectDirectory(_parent?: unknown): Promise<string | null> {
+  console.warn("[file-dialogs] selectProjectDirectory is unavailable without a desktop shell");
+  return null;
 }
 
 /**
- * Open a native file picker for session JSONL files.
+ * Open a session JSONL file picker. Unavailable without a desktop shell.
  */
-export async function selectSessionFile(parent: BrowserWindow): Promise<string | null> {
-  const result = await dialog.showOpenDialog(parent, {
-    title: "选择会话文件",
-    properties: ["openFile"],
-    filters: [
-      { name: "会话文件", extensions: ["jsonl"] },
-      { name: "所有文件", extensions: ["*"] },
-    ],
-  });
-
-  if (result.canceled || result.filePaths.length === 0) {
-    return null;
-  }
-
-  return result.filePaths[0];
+export async function selectSessionFile(_parent?: unknown): Promise<string | null> {
+  console.warn("[file-dialogs] selectSessionFile is unavailable without a desktop shell");
+  return null;
 }
 
 /**
- * Open a native multi-file picker for chat attachments.
+ * Open a multi-file picker for chat attachments. Unavailable without a desktop shell.
  */
-export async function selectChatFiles(parent: BrowserWindow): Promise<string[]> {
-  const result = await dialog.showOpenDialog(parent, {
-    title: "选择文件",
-    properties: ["openFile", "multiSelections"],
-    filters: [
-      { name: "所有文件", extensions: ["*"] },
-    ],
-  });
-
-  if (result.canceled) {
-    return [];
-  }
-
-  return result.filePaths;
+export async function selectChatFiles(_parent?: unknown): Promise<string[]> {
+  console.warn("[file-dialogs] selectChatFiles is unavailable without a desktop shell");
+  return [];
 }

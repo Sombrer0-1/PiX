@@ -2,8 +2,8 @@
  * Shared Markdown Renderer
  *
  * Extracted from SessionView.vue: the marked configuration, HTML/link
- * sanitization and code-block enhancement are shared by the main answer and
- * the subagent output so both render through the same security policy.
+ * sanitization and code-block enhancement are shared by the main answer
+ * so rendering stays under the same security policy.
  * Main-answer HTML must stay equivalent to the pre-extraction build; the
  * protocol whitelist is never relaxed.
  */

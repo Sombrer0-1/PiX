@@ -10,7 +10,7 @@
  * full PlanRuntimeSnapshot CustomEntry and emits controller events; product
  * events go through the injected collector.
  *
- * 1.4.1 scope gates (locked): release "1.4.2" (subagent_background allowed),
+ * 1.4.1 scope gates (locked): release "1.4.2",
  * task-group fields (waitingTaskGroupId/consumedTaskGroupId/
  * consumedTaskSummary, pendingTaskLinkReleases) with two-phase consumption,
  * session-close keeps task-linked waiting steps. 1.4.2 (R4): task-linked
@@ -111,7 +111,7 @@ export interface PlanUserRequest {
 export type StepDelegateResult =
   | { stepId: string; status: "result"; summary: string; deviations?: PlanDeviation[]; groupId?: string }
   | { stepId: string; status: "failed"; summary: string; deviations?: PlanDeviation[]; groupId?: string }
-  | { stepId: string; status: "backgrounded"; groupId: string; taskIds: string[] }; // 1.4.1 起返回；最小 link，不让 Plan 层依赖 AgentTask UI 类型
+  | { stepId: string; status: "backgrounded"; groupId: string; taskIds: string[] };
 
 /**
  * One observable file change of a Plan-linked background task (1.4.1); the
@@ -141,12 +141,6 @@ export interface PlanControllerContext {
   requestUserInput: RequestUserInputHandler;
   recordProductEvent: (e: ProductEvent) => void;
   persistForegroundTaskResult?: boolean;
-  /** 1.4.0: foreground only; 1.4.1 adds background delegation via AgentTaskService. */
-  delegateSubagentStep?: (
-    step: PlanStep,
-    link: PlanStepExecutionLink,
-    presentation: "foreground" | "background",
-  ) => Promise<StepDelegateResult>;
   cancelPlanDelegation?: (planId: string, version: number) => Promise<void>;
   /** 1.4.1: Plan-linked background task file changes, provided by the SessionBridge adapter. */
   subscribePlanLinkedTaskEvents?: (listener: (event: PlanLinkedTaskFileChangeEvent) => void) => () => void;
@@ -788,11 +782,7 @@ export class PlanController {
     this._snapshot.updatedAt = Date.now();
     this._commit("plan_step_running");
     this._bindSessionEvents();
-    if (step.executionTarget === "parent") {
-      await this._triggerExecutionTurn(step);
-    } else {
-      await this._delegateStep(step);
-    }
+    await this._triggerExecutionTurn(step);
     return { ok: true };
   }
 
@@ -1655,11 +1645,7 @@ export class PlanController {
     if (isStart) {
       this._recordEvent("plan_execution_started", { version, status: "executing" });
     }
-    if (next.executionTarget === "parent") {
-      await this._triggerExecutionTurn(next);
-      return { ok: true };
-    }
-    await this._delegateStep(next);
+    await this._triggerExecutionTurn(next);
     return { ok: true };
   }
 
@@ -1711,95 +1697,6 @@ export class PlanController {
     );
   }
 
-  /**
-   * Delegate a subagent step (1.4.0: foreground; 1.4.1: foreground +
-   * background) and inject the result into the parent turn. A backgrounded
-   * delegation puts the step into waiting_input(agent_task), records
-   * waitingTaskGroupId and pauses the top-level plan; the parent model never
-   * sees the group handle directly and the adapter forces executionTarget.
-   */
-  private async _delegateStep(step: PlanStep): Promise<void> {
-    const delegate = this._ctx.delegateSubagentStep;
-    const plan = this._snapshot.plan!;
-    if (!delegate) {
-      step.status = "failed";
-      step.waitingReason = "";
-      step.waitingTaskGroupId = undefined;
-      this._commitStep(plan, step, "plan_step_failed");
-      this._afterStepFailed();
-      return;
-    }
-    step.status = "running";
-    step.waitingReason = "";
-    this._commitStep(plan, step, "plan_step_running");
-    this._invalidateExecutionTurns();
-    const link: PlanStepExecutionLink = { planId: plan.planId, version: plan.version, stepId: step.stepId };
-    this._delegatingStepId = step.stepId;
-    const presentation: "foreground" | "background" = step.executionTarget === "subagent_background" ? "background" : "foreground";
-    try {
-      const result = await delegate(step, link, presentation);
-      if (this._disposed || this._snapshot.phase !== "executing" || this._snapshot.plan?.version !== plan.version) {
-        return; // cancelled/revised while delegating; the result is discarded.
-      }
-      if (result.status === "backgrounded") {
-        this._registerPlanLinkedGroup(result.groupId, link);
-        // The group runs in the app service; the step waits for the user's
-        // continuePlan (two-phase consumption) and the plan pauses.
-        step.status = "waiting_input";
-        step.waitingReason = "agent_task";
-        step.waitingTaskGroupId = result.groupId;
-        plan.status = "paused";
-        this._snapshot.phase = "paused";
-        this._snapshot.updatedAt = Date.now();
-        this._commitStep(plan, step, "plan_step_waiting_input");
-        return;
-      }
-      if (result.groupId) {
-        this._registerPlanLinkedGroup(result.groupId, link);
-      }
-      const deviations = result.deviations ?? [];
-      for (const deviation of deviations) {
-        this._recordDeviation(deviation);
-      }
-      if (this._ctx.persistForegroundTaskResult && result.groupId && result.status === "result") {
-        step.consumedTaskGroupId = result.groupId;
-        step.consumedTaskSummary = result.summary;
-        this._commitStep(plan, step, "plan_step_running");
-        await this._confirmConsumed(result.groupId, link);
-        if (this._disposed || this._snapshot.phase !== "executing" || this._snapshot.plan?.version !== plan.version) {
-          return;
-        }
-      }
-      const content = [
-        serializePlanContextMessage(plan, "executing"),
-        "",
-        `The subagent finished plan step "${step.stepKey}" (${step.title}).`,
-        "",
-        `Result: ${result.status === "result" ? "completed" : "failed"}`,
-        result.summary,
-        deviations.length > 0
-          ? `\nDeviations detected:\n${deviations.map((d) => `- ${d.type}: ${d.path ?? d.command ?? ""} (${d.reason})`).join("\n")}`
-          : "",
-        "",
-        "Verify the subagent's work against the step's verification criteria, then call update_plan_step with completed (non-empty completionSummary + non-failed verificationResult) or failed.",
-      ].join("\n");
-      this._armExecutionTurn();
-      await this._ctx.getSession().sendCustomMessage(
-        { customType: PLAN_CONTEXT_MESSAGE_TYPE, content, display: false, context: "internal" },
-        { triggerTurn: true },
-      );
-    } catch (err) {
-      console.warn("[PlanController] subagent delegation failed:", err);
-      if (!this._disposed && this._snapshot.phase === "executing" && this._snapshot.plan?.version === plan.version) {
-        step.status = "failed";
-        step.waitingReason = "";
-        this._commitStep(plan, step, "plan_step_failed");
-        this._afterStepFailed();
-      }
-    } finally {
-      this._delegatingStepId = undefined;
-    }
-  }
 
   /** After a step completed: completion check, else inject the next step. */
   private _afterStepCompleted(): void {
@@ -1823,15 +1720,9 @@ export class PlanController {
     }
     const next = this._pickNextStep();
     if (next) {
-      if (next.executionTarget === "parent") {
-        void this._triggerExecutionTurn(next).catch((err) => {
-          console.warn("[PlanController] failed to inject next step:", err);
-        });
-      } else {
-        void this._delegateStep(next).catch((err) => {
-          console.warn("[PlanController] failed to delegate next step:", err);
-        });
-      }
+      void this._triggerExecutionTurn(next).catch((err) => {
+        console.warn("[PlanController] failed to inject next step:", err);
+      });
     }
   }
 
@@ -2081,7 +1972,6 @@ export class PlanController {
     const execution = this._ctx.getExecutionContext();
     return {
       logicalCwd: execution.logicalCwd,
-      isWsl: execution.isWsl,
       executionBackend: execution.executionBackend,
     };
   }

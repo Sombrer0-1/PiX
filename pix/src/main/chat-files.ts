@@ -19,11 +19,8 @@ export interface ProcessChatFileOptions {
 	autoResizeImages?: boolean;
 	/**
 	 * Translate a physical (host) absolute path into the model-visible runtime
-	 * path. WSL sessions pass the backend's displayPath so attachment `path`
-	 * fields and `<file name>` tags never leak UNC/drive letters. When omitted,
-	 * paths are used verbatim (existing Windows behavior). Its presence also
-	 * skips the macOS-only NFC/NFD/NFKC/NFKD + curly-quote existsSync probing,
-	 * which would otherwise cost 10+ 9P round-trips per file under WSL.
+	 * path. When omitted, paths are used verbatim. Its presence also skips the
+	 * macOS-only NFC/NFD/NFKC/NFKD + curly-quote existsSync probing.
 	 */
 	displayPath?: (physical: string) => string;
 }
@@ -35,9 +32,8 @@ export async function processChatFiles(
 ): Promise<ProcessedChatFiles> {
 	const autoResizeImages = options?.autoResizeImages ?? true;
 	const toDisplay = options?.displayPath ?? ((path: string) => path);
-	// displayPath is only injected under WSL; its presence also signals that the
-	// macOS-only normalization probing is unnecessary (and prohibitively slow
-	// over 9P). IO still uses the physical `cwd` and physical absolute paths.
+	// When displayPath is supplied, skip the macOS-only normalization probing.
+	// IO still uses the physical `cwd` and physical absolute paths.
 	const skipProbe = Boolean(options?.displayPath);
 	let text = "";
 	const images: ImageContent[] = [];

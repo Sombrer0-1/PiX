@@ -10,8 +10,6 @@ export type {
   ProjectLocationInput,
   ResolveProjectLocationResult,
   SessionInfo,
-  WslDistroInfo,
-  WslDistroListResult,
 } from "../../shared/types";
 
 declare global {

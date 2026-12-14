@@ -142,7 +142,6 @@ function makeExecutionContext(): ProjectExecutionContext {
     location: makeLocation(),
     logicalCwd: WORKSPACE,
     physicalCwd: WORKSPACE,
-    isWsl: false,
   };
 }
 

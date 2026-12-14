@@ -13,14 +13,11 @@ import { useWorkspaceRpc } from "../composables/useWorkspaceRpc";
 import type { ModelInfo, ThinkingLevel } from "@/types/rpc";
 import { thinkingLevelItems } from "../utils/thinking-labels";
 import { toPlain } from "../utils/plain";
-import { AGENT_TASK_DEFAULT_RUNNING_SLOTS, AGENT_TASK_MAX_RUNNING_SLOTS } from "@earendil-works/pix-runtime/shared/agent-task-types";
-import { isAbsoluteComputerUseDriverPath, type ComputerUseSettings } from "@shared/computer-use-types.js";
 import SettingsGroup from "../components/settings/SettingsGroup.vue";
 import SettingsRow from "../components/settings/SettingsRow.vue";
 import WindowTitlebar from "../components/layout/WindowTitlebar.vue";
 import McpSettings from "../components/settings/McpSettings.vue";
 import CustomProviders from "../components/settings/CustomProviders.vue";
-import ComputerUseSettingsSection from "../components/settings/ComputerUseSettings.vue";
 
 const router = useRouter();
 const route = useRoute();
@@ -33,8 +30,7 @@ type SettingsSection =
   | "general"
   | "plan"
   | "images"
-  | "computer-use"
-  | "environment"
+    | "environment"
   | "resources"
   | "model"
   | "custom"
@@ -65,11 +61,11 @@ const sections: {
   },
   {
     key: "plan",
-    label: "规划与任务",
+    label: "规划",
     icon: "mdi-clipboard-list-outline",
     group: "使用偏好",
-    description: "配置规划模型与后台 Agent 任务。",
-    keywords: "规划模型 思考强度 自动后台 阈值 子 Agent 并发 排队",
+    description: "配置规划模型。",
+    keywords: "规划模型 思考强度",
   },
   {
     key: "images",
@@ -79,21 +75,14 @@ const sections: {
     description: "管理图片输入与眼睛模型。",
     keywords: "自动缩放 禁图 阻止图片 视觉 takeHerEyes 提供商",
   },
-  {
-    key: "computer-use",
-    label: "电脑操控",
-    icon: "mdi-monitor-screenshot",
-    group: "使用偏好",
-    description: "让 Agent 观察并操作本机桌面。",
-    keywords: "computer use 电脑操控 桌面 截图 驱动 cua 自动化",
-  },
+
   {
     key: "environment",
     label: "执行环境",
     icon: "mdi-console",
     group: "工作区",
-    description: "配置 Shell、网络及新项目的 WSL 默认值。",
-    keywords: "Shell 路径 Bash 命令前缀 npm HTTP 空闲超时 WSL2 发行版 Linux 目录",
+    description: "配置 Shell、网络等执行环境。",
+    keywords: "Shell 路径 Bash 命令前缀 npm HTTP 空闲超时",
   },
   {
     key: "resources",
@@ -228,41 +217,17 @@ const blockImages = ref(false);
 const takeHerEyesEnabled = ref(false);
 const takeHerEyesModel = ref("");
 
-// computer-use（电脑操控）全局设置；缺省 = 全局关闭 + 全部默认值
-// （数值夹取由主进程的 resolveComputerUseSettings 读取时完成，这里保留用户原值）。
-const computerUse = ref<ComputerUseSettings>({ enabled: false });
-
 // Plan-mode settings (1.4.0). Empty planModelKey/planThinkingLevel mean
 // "inherit the current session model" and persist as undefined.
 const planModelKey = ref("");
 const planThinkingLevel = ref<ThinkingLevel | "">("");
 const enableProductAnalytics = ref(false);
 
-// 1.4.1: auto-background threshold for foreground agent tasks (ms);
-// 0 = off. Hydrated from the store on mount, which defaults absent to 0.
-const autoBackgroundMs = ref(0);
-const agentTaskMaxConcurrent = ref(AGENT_TASK_DEFAULT_RUNNING_SLOTS);
-const agentTaskConcurrentTicks: Record<number, string> = {
-  1: "1",
-  2: "2",
-  3: "3",
-  4: "4",
-  5: "5",
-  6: "6",
-  7: "7",
-  8: "8",
-};
-
 const shellPath = ref("");
 const shellCommandPrefix = ref("");
 const npmCommand = ref("");
 const httpIdleTimeoutMs = ref(0);
 
-// WSL global defaults. These only seed new-project dialog defaults; the
-// persisted per-project environment remains authoritative (wsl_plan §6.1).
-const wslEnabled = ref(false);
-const wslDistro = ref("");
-const wslDefaultCwd = ref("/home");
 
 const extensionPaths = ref("");
 const skillPaths = ref("");
@@ -332,19 +297,13 @@ const formSnapshot = computed(() =>
     blockImages.value,
     takeHerEyesEnabled.value,
     takeHerEyesModel.value,
-    computerUse.value,
     planModelKey.value,
     planThinkingLevel.value,
     enableProductAnalytics.value,
-    autoBackgroundMs.value,
-    agentTaskMaxConcurrent.value,
     shellPath.value,
     shellCommandPrefix.value,
     npmCommand.value,
     httpIdleTimeoutMs.value,
-    wslEnabled.value,
-    wslDistro.value,
-    wslDefaultCwd.value,
     extensionPaths.value,
     skillPaths.value,
     promptTemplatePaths.value,
@@ -506,27 +465,6 @@ const planThinkingLevelItems: Array<{ title: string; value: ThinkingLevel | "" }
   ...thinkingLevelItems,
 ];
 
-// 1.4.1: auto-background threshold choices; 0 = off (never auto-background).
-const autoBackgroundMsItems: Array<{ title: string; value: number }> = [
-  { title: "关闭", value: 0 },
-  { title: "1 分钟", value: 60_000 },
-  { title: "2 分钟", value: 120_000 },
-  { title: "5 分钟", value: 300_000 },
-];
-
-const wslDistroItems = computed(() =>
-  settingsStore.wslDistros.map((d) => ({
-    title: d.name,
-    value: d.name,
-    subtitle: `v${d.version} · ${d.state}`,
-  })),
-);
-
-const wslDefaultCwdValid = computed(() => {
-  const value = wslDefaultCwd.value.trim();
-  return value.startsWith("/") && !value.includes("\\");
-});
-
 function modelKey(model: { provider: string; id: string }): string {
   return `${model.provider}/${model.id}`;
 }
@@ -580,23 +518,13 @@ async function loadSettings(): Promise<void> {
     settingsStore.settings.takeHerEyes?.provider && settingsStore.settings.takeHerEyes?.modelId
       ? `${settingsStore.settings.takeHerEyes.provider}/${settingsStore.settings.takeHerEyes.modelId}`
       : "";
-  computerUse.value = settingsStore.settings.computerUse ?? { enabled: false };
   planModelKey.value =
     settingsStore.settings.planModel?.provider && settingsStore.settings.planModel?.modelId
       ? `${settingsStore.settings.planModel.provider}/${settingsStore.settings.planModel.modelId}`
       : "";
   planThinkingLevel.value = settingsStore.settings.planThinkingLevel ?? "";
   enableProductAnalytics.value = settingsStore.settings.enableProductAnalytics ?? false;
-  autoBackgroundMs.value = settingsStore.autoBackgroundMs;
-  agentTaskMaxConcurrent.value = settingsStore.agentTaskMaxConcurrent;
   defaultAcp.value = settingsStore.settings.defaultAcp === true;
-  wslEnabled.value = settingsStore.settings.wsl?.enabled ?? false;
-  wslDistro.value = settingsStore.settings.wsl?.distro ?? "";
-  wslDefaultCwd.value = settingsStore.settings.wsl?.defaultCwd || "/home";
-  // Probe distros for the WSL section. Failures land in wslDiagnostic and only
-  // disable the WSL controls, never the rest of the settings page. The store
-  // tracks wslDistrosLoaded internally; the page only reads the results.
-  void settingsStore.loadWslDistros();
 
   await loadPiSettings();
   baseline.value = formSnapshot.value;
@@ -705,20 +633,6 @@ async function saveSettings(): Promise<void> {
     saveError.value = "Agent 配置尚未保存，请恢复会话连接后重试。";
     return;
   }
-  if (wslEnabled.value && !wslDefaultCwdValid.value) {
-    saveError.value = "请输入以 / 开头且不含反斜杠的 Linux 路径。";
-    selectSection("environment");
-    return;
-  }
-  if (
-    !Number.isInteger(agentTaskMaxConcurrent.value) ||
-    agentTaskMaxConcurrent.value < 1 ||
-    agentTaskMaxConcurrent.value > AGENT_TASK_MAX_RUNNING_SLOTS
-  ) {
-    saveError.value = "Agent 并发上限须为 1–8 的整数。";
-    selectSection("plan");
-    return;
-  }
   if (
     !Number.isInteger(autocompleteMaxVisible.value) ||
     autocompleteMaxVisible.value < 3 ||
@@ -726,12 +640,6 @@ async function saveSettings(): Promise<void> {
   ) {
     saveError.value = "自动补全显示数须为 3–20 的整数。";
     selectSection("advanced");
-    return;
-  }
-  const driverPath = computerUse.value.driverPath;
-  if (typeof driverPath === "string" && driverPath !== "" && !isAbsoluteComputerUseDriverPath(driverPath)) {
-    saveError.value = "自定义驱动路径须为绝对路径（例如 C:\\tools\\cua-driver.exe 或 /usr/local/bin/cua-driver）。";
-    selectSection("computer-use");
     return;
   }
   saving.value = true;
@@ -773,25 +681,13 @@ async function saveSettings(): Promise<void> {
         provider: selectedEyeModel?.provider,
         modelId: selectedEyeModel?.modelId,
       },
-      // computer-use 设置：与 takeHerEyes 同模式，
-      // 全量提交当前表单值（可选字段缺省即用主进程默认）。
-      // toPlain：computerUse.value 是深层 reactive Proxy，直接放进 IPC 负载会
-      // 让结构化克隆抛 DataCloneError，导致设置页所有保存失败。
-      computerUse: toPlain(computerUse.value),
       // 1.4.0 plan-mode settings; empty selection persists as undefined
       // ("inherit the session model").
       planModel: selectedPlanModel,
       planThinkingLevel: planThinkingLevel.value || undefined,
       enableProductAnalytics: enableProductAnalytics.value,
       // 1.4.1: auto-background threshold; 0 = off.
-      autoBackgroundMs: autoBackgroundMs.value,
-      agentTaskMaxConcurrent: agentTaskMaxConcurrent.value,
       defaultAcp: defaultAcp.value === true ? true : undefined,
-      wsl: {
-        enabled: wslEnabled.value,
-        distro: wslDistro.value,
-        defaultCwd: wslDefaultCwd.value.trim() || "/home",
-      },
     });
     if (rpc.isConnected.value && piReady.value) {
       await rpc.setPiSettings(setters.map(([key, value]) => ({ key, value })));
@@ -1103,46 +999,6 @@ async function downloadAndInstall(): Promise<void> {
                   />
                 </SettingsRow>
               </SettingsGroup>
-              <SettingsGroup title="Agent 任务">
-                <SettingsRow
-                  title="自动后台化阈值"
-                  control-id="setting-autoBackgroundMs"
-                  description="到达阈值后显示后台提示，父 Agent 仍等待结果；手动转后台或 run_in_background 才会立即返回。"
-                >
-                  <v-select
-                    v-model="autoBackgroundMs"
-                    id="setting-autoBackgroundMs"
-                    aria-label="自动后台化阈值"
-                    density="compact"
-                    :items="autoBackgroundMsItems"
-                    item-title="title"
-                    item-value="value"
-                    hide-details
-                    data-test="auto-background-select"
-                  />
-                </SettingsRow>
-                <SettingsRow
-                  title="子 Agent 并发上限"
-                  control-id="setting-agentTaskMaxConcurrent"
-                  description="运行和等待输入的任务合计，超额排队。"
-                >
-                  <v-slider
-                    v-model="agentTaskMaxConcurrent"
-                    id="setting-agentTaskMaxConcurrent"
-                    aria-label="子 Agent 并发上限"
-                    density="compact"
-                    :min="1"
-                    :max="AGENT_TASK_MAX_RUNNING_SLOTS"
-                    :step="1"
-                    show-ticks="always"
-                    :ticks="agentTaskConcurrentTicks"
-                    tick-size="4"
-                    thumb-label="always"
-                    hide-details
-                    data-test="agent-task-max-concurrent-slider"
-                  />
-                </SettingsRow>
-              </SettingsGroup>
             </section>
             <section v-show="activeSection === 'images'" class="section-panel" aria-label="images">
               <h1 class="section-title">{{ sections.find((section) => section.key === "images")?.label }}</h1>
@@ -1215,11 +1071,6 @@ async function downloadAndInstall(): Promise<void> {
                 </SettingsRow>
               </SettingsGroup>
             </section>
-            <section v-show="activeSection === 'computer-use'" class="section-panel" aria-label="computer-use">
-              <h1 class="section-title">{{ sections.find((section) => section.key === "computer-use")?.label }}</h1>
-              <p class="section-desc">{{ sections.find((section) => section.key === "computer-use")?.description }}</p>
-              <ComputerUseSettingsSection v-model="computerUse" />
-            </section>
             <section v-show="activeSection === 'environment'" class="section-panel" aria-label="environment">
               <h1 class="section-title">{{ sections.find((section) => section.key === "environment")?.label }}</h1>
               <p class="section-desc">{{ sections.find((section) => section.key === "environment")?.description }}</p>
@@ -1227,7 +1078,6 @@ async function downloadAndInstall(): Promise<void> {
                 <SettingsRow
                   title="Shell 路径"
                   control-id="setting-shellPath"
-                  description="Shell 可执行文件路径；WSL 在下方配置。"
                   wide
                 >
                   <v-text-field
@@ -1281,61 +1131,6 @@ async function downloadAndInstall(): Promise<void> {
                     hide-details="auto"
                     :disabled="!piReady || !rpc.isConnected.value"
                     min="0"
-                  />
-                </SettingsRow>
-              </SettingsGroup>
-              <v-alert
-                v-if="settingsStore.wslDiagnostic"
-                type="warning"
-                variant="tonal"
-                density="compact"
-                class="mb-4"
-                title="WSL 不可用"
-                >{{ settingsStore.wslDiagnostic
-                }}<button class="inline-retry" @click="settingsStore.loadWslDistros()">重新探测</button></v-alert
-              ><SettingsGroup title="WSL2">
-                <SettingsRow
-                  title="启用 WSL2"
-                  control-id="setting-wslEnabled"
-                  description="作为新建项目的默认环境，不影响当前项目。"
-                >
-                  <v-switch
-                    v-model="wslEnabled"
-                    id="setting-wslEnabled"
-                    aria-label="启用 WSL2"
-                    density="compact"
-                    label="启用 WSL2"
-                    hide-details
-                  />
-                </SettingsRow>
-                <SettingsRow title="默认发行版" control-id="setting-wslDistro" description="新项目须显式选择发行版。">
-                  <v-select
-                    v-model="wslDistro"
-                    id="setting-wslDistro"
-                    aria-label="默认发行版"
-                    density="compact"
-                    :items="wslDistroItems"
-                    item-title="title"
-                    item-value="value"
-                    hide-details
-                    :disabled="!wslEnabled || !settingsStore.wslDistrosLoaded || wslDistroItems.length === 0"
-                    no-data-text="未发现 WSL2 发行版"
-                  />
-                </SettingsRow>
-                <SettingsRow
-                  title="默认项目目录"
-                  control-id="setting-wslDefaultCwd"
-                  description="绝对 Linux 路径，以 / 开头。"
-                  wide
-                >
-                  <v-text-field
-                    v-model="wslDefaultCwd"
-                    id="setting-wslDefaultCwd"
-                    aria-label="默认项目目录"
-                    density="compact"
-                    hide-details="auto"
-                    :disabled="!wslEnabled"
-                    :error-messages="wslDefaultCwd && !wslDefaultCwdValid ? '请输入绝对 Linux 路径' : ''"
                   />
                 </SettingsRow>
               </SettingsGroup>

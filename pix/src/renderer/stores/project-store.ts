@@ -38,8 +38,6 @@ function api(): PixApi {
       onPiReady: () => () => {},
       onUserInputRequest: () => () => {},
       listSessions: async () => [],
-      listTeamLeaderSessions: async () => [],
-      listWslDistros: async () => ({ distros: [], diagnostic: DESKTOP_API_UNAVAILABLE }),
       resolveProjectLocation: async () => ({ success: false, error: DESKTOP_API_UNAVAILABLE }),
       windowMinimize: async () => {},
       windowMaximize: async () => {},
@@ -78,10 +76,7 @@ export const useProjectStore = defineStore("project", () => {
   const currentProject = ref<ProjectInfo | null>(null);
   const sessions = ref<SessionInfo[]>([]);
   const currentSession = ref<SessionInfo | null>(null);
-  const teamSessions = ref<SessionInfo[]>([]);
-  const currentTeamSession = ref<SessionInfo | null>(null);
   const isLoadingSessions = ref(false);
-  const isLoadingTeamSessions = ref(false);
 
   async function loadSettings(): Promise<void> {
     try {
@@ -129,13 +124,9 @@ export const useProjectStore = defineStore("project", () => {
     if (options.loadSessions === false) {
       sessions.value = [];
       currentSession.value = null;
-      teamSessions.value = [];
-      currentTeamSession.value = null;
       await recentProjectsChain;
       return;
     }
-    teamSessions.value = [];
-    currentTeamSession.value = null;
     // recentProjects is a read-modify-write of the same settings array that
     // listSessions later patches (sessionCount). Running them in parallel let
     // the slower writer clobber the other's fields. Settings RMW first, then
@@ -209,23 +200,6 @@ export const useProjectStore = defineStore("project", () => {
     }
   }
 
-  async function listTeamLeaderSessions(): Promise<void> {
-    const project = currentProject.value;
-    if (!project) return;
-    isLoadingTeamSessions.value = true;
-    try {
-      // currentProject is a Vue reactive proxy; strip reactivity before IPC.
-      const sessionInfos = await api().listTeamLeaderSessions(toPlain(project));
-      if (Array.isArray(sessionInfos)) {
-        if (currentProject.value && projectKey(currentProject.value) !== projectKey(project)) return;
-        teamSessions.value = sessionInfos;
-      }
-    } catch (err) {
-      console.error("[project-store] Failed to list team leader sessions:", err);
-    } finally {
-      isLoadingTeamSessions.value = false;
-    }
-  }
 
   function setCurrentSession(session: SessionInfo | null): void {
     currentSession.value = session;
@@ -242,20 +216,7 @@ export const useProjectStore = defineStore("project", () => {
     return currentSession.value;
   }
 
-  function setCurrentTeamSession(session: SessionInfo | null): void {
-    currentTeamSession.value = session;
-  }
 
-  function syncCurrentTeamSession(sessionFile: string | undefined, sessionId: string | undefined): SessionInfo | null {
-    const normalizedSessionFile = normalizePath(sessionFile);
-    const match = teamSessions.value.find((session) => {
-      if (normalizedSessionFile && normalizePath(session.path) === normalizedSessionFile) return true;
-      return !!sessionId && session.id === sessionId;
-    });
-
-    currentTeamSession.value = match ?? null;
-    return currentTeamSession.value;
-  }
 
   function addSession(session: SessionInfo): void {
     const existing = sessions.value.findIndex((s) => s.id === session.id);
@@ -274,21 +235,15 @@ export const useProjectStore = defineStore("project", () => {
     currentProject,
     sessions,
     currentSession,
-    teamSessions,
-    currentTeamSession,
     isLoadingSessions,
-    isLoadingTeamSessions,
     loadSettings,
     openProject,
     isCurrentProject,
     setCurrentProject,
     listSessions,
-    listTeamLeaderSessions,
     removeRecentProject,
     setCurrentSession,
     syncCurrentSession,
-    setCurrentTeamSession,
-    syncCurrentTeamSession,
     addSession,
   };
 });

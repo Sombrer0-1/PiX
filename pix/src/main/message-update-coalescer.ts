@@ -8,8 +8,8 @@
  * listeners and webContents.send: consecutive thinking_delta events are
  * concatenated, text/toolcall deltas collapse latest-wins, and markers plus
  * every non-message_update event flush the pending update and pass through
- * immediately, preserving event order. Main-process consumers (task
- * transcripts, team manager) still receive each individual event upstream.
+ * immediately, preserving event order. Main-process consumers still receive
+ * each individual event upstream.
  *
  * This module only merges events: it holds no window reference and never calls
  * webContents.send itself - the sink is supplied by the caller.

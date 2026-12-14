@@ -5,11 +5,11 @@
  * mode bypass / usage + over-long hints), the useBtw state machine
  * (loading -> answered / failed, aborted discard, retry, close, destroy on
  * sendMessage, elapsed timer), paletteCommands merge (solo injects a local
- * builtin /btw entry and dedupes; team does not inject), and the BtwCard
+ * builtin /btw entry and dedupes), and the BtwCard
  * render contract (title / footer format / retry button).
  *
  * The component tree talks to main only through window.pixApi (btwAsk /
- * btwCancel plus the plan/workflow/chat channels) and the mocked composables
+ * btwCancel plus the plan/chat channels) and the mocked composables
  * / stores, so no Electron runtime is loaded.
  */
 
@@ -24,7 +24,6 @@ import CenterPanel from "../components/layout/CenterPanel.vue";
 import BtwCard from "../components/input/BtwCard.vue";
 import { useBtw } from "../composables/useBtw";
 import { renderMarkdown } from "../utils/markdown";
-import { computerUseApiMocks } from "./helpers/computer-use-fixtures";
 
 // ============================================================================
 // Mocks (module-level, hoisted)
@@ -67,25 +66,11 @@ const projectStoreMock = vi.hoisted(() => ({
   state: {
     currentProject: { value: null },
     currentSession: { value: null },
-    currentTeamSession: { value: null },
     listSessions: vi.fn().mockResolvedValue(undefined),
     syncCurrentSession: vi.fn(),
-    listTeamLeaderSessions: vi.fn().mockResolvedValue(undefined),
-    syncCurrentTeamSession: vi.fn(),
   },
 }));
 
-const teamStoreMock = vi.hoisted(() => ({
-  state: {
-    teamMode: { value: false },
-    isTeamActive: { value: false },
-    isLoading: { value: false },
-    pendingProtocolCount: { value: 0 },
-    teamName: { value: null },
-    lastError: { value: null },
-    toggleTeamMode: vi.fn().mockResolvedValue(true),
-  },
-}));
 
 const settingsStoreMock = vi.hoisted(() => ({
   state: {
@@ -130,25 +115,11 @@ vi.mock("../stores/project-store", () => ({
   useProjectStore: () => ({
     currentProject: projectStoreMock.state.currentProject.value,
     currentSession: projectStoreMock.state.currentSession.value,
-    currentTeamSession: projectStoreMock.state.currentTeamSession.value,
     listSessions: projectStoreMock.state.listSessions,
     syncCurrentSession: projectStoreMock.state.syncCurrentSession,
-    listTeamLeaderSessions: projectStoreMock.state.listTeamLeaderSessions,
-    syncCurrentTeamSession: projectStoreMock.state.syncCurrentTeamSession,
   }),
 }));
 
-vi.mock("../stores/team-store", () => ({
-  useTeamStore: () => ({
-    teamMode: teamStoreMock.state.teamMode.value,
-    isTeamActive: teamStoreMock.state.isTeamActive.value,
-    isLoading: teamStoreMock.state.isLoading.value,
-    pendingProtocolCount: teamStoreMock.state.pendingProtocolCount.value,
-    teamName: teamStoreMock.state.teamName.value,
-    lastError: teamStoreMock.state.lastError.value,
-    toggleTeamMode: teamStoreMock.state.toggleTeamMode,
-  }),
-}));
 
 vi.mock("../stores/settings-store", () => ({
   useSettingsStore: () => ({
@@ -183,8 +154,6 @@ let btwAsk: ReturnType<typeof vi.fn>;
 let btwCancel: ReturnType<typeof vi.fn>;
 let sendPlanCommand: ReturnType<typeof vi.fn>;
 let onPlanEvent: ReturnType<typeof vi.fn>;
-let sendWorkflowCommand: ReturnType<typeof vi.fn>;
-let onWorkflowEvent: ReturnType<typeof vi.fn>;
 let selectChatFiles: ReturnType<typeof vi.fn>;
 let planEventCallback: ((event: unknown) => void) | null;
 let wrapper: ReturnType<typeof mount> | undefined;
@@ -198,20 +167,14 @@ function installPixApiMock(): void {
     planEventCallback = callback;
     return () => {};
   });
-  sendWorkflowCommand = vi.fn().mockResolvedValue({ success: true, data: [] });
-  onWorkflowEvent = vi.fn(() => () => {});
   selectChatFiles = vi.fn().mockResolvedValue([]);
   window.pixApi = {
     btwAsk,
     btwCancel,
     sendPlanCommand,
     onPlanEvent,
-    sendWorkflowCommand,
-    onWorkflowEvent,
     sendTodoCommand: vi.fn().mockResolvedValue({ success: true }),
     onTodoEvent: vi.fn(() => () => {}),
-    // CenterPanel 挂载 ComputerUseToggle/ActivityBar → store.start() 走的 computer-use IPC 表面。
-    ...computerUseApiMocks(),
     selectChatFiles,
   } as unknown as PixApi;
 }
@@ -251,7 +214,6 @@ function mountPanel(): ReturnType<typeof mount> {
         ThinkingSelector: true,
         ClarificationCard: true,
         ClarificationChip: true,
-        TeamDashboard: true,
         WorkerStatusBar: true,
         TaskCenterView: true,
         PlanModeToggle: true,
@@ -293,7 +255,6 @@ beforeEach(() => {
   rpcMock.state.commands.value = [];
   sessionMock.state.displayBlocks.value = [];
   sessionMock.state.lastRetryableError.value = null;
-  teamStoreMock.state.teamMode.value = false;
   projectStoreMock.state.currentProject.value = null;
   installPixApiMock();
   // 重置 useBtw 模块级单例到无卡状态（close 会调一次 btwCancel，清掉该次调用）。
@@ -537,20 +498,6 @@ describe("CenterPanel /btw interception", () => {
     });
   });
 
-  it("does not intercept in team mode: the host composer is not rendered", async () => {
-    // 团队模式的输入是 RoundtableComposer(走 TeamCommand),CenterPanel 的 solo
-    // composer 不渲染,因此 /btw 永远到不了 host prompt / 乐观消息路径。
-    teamStoreMock.state.teamMode.value = true;
-    const w = await mountAndFlush();
-    await flushPromises();
-
-    expect(w.find(".composer-textarea").exists()).toBe(false);
-    expect(w.find(".btw-card").exists()).toBe(false);
-    expect(btwAsk).not.toHaveBeenCalled();
-    expect(rpcMock.state.sendCommandAsync).not.toHaveBeenCalled();
-    expect(sessionMock.state.appendOptimisticUserMessage).not.toHaveBeenCalled();
-  });
-
   it("shows the usage card for a bare /btw without sending a request", async () => {
     const w = await mountAndFlush();
     await w.get(".composer-textarea").setValue("/btw");
@@ -693,21 +640,6 @@ describe("palette commands", () => {
     const btwEntry = commands.find((command) => command.name === "btw");
     expect(btwEntry?.source).toBe("builtin");
     expect(btwEntry?.description).toBe("不打断主流程的快速提问");
-  });
-
-  it("does not inject /btw in team mode", async () => {
-    rpcMock.state.commands.value = [
-      { name: "compact", source: "builtin", sourceInfo: {} },
-      { name: "btw", source: "extension", sourceInfo: {} },
-    ];
-    teamStoreMock.state.teamMode.value = true;
-    const w = await mountAndFlush();
-    await flushPromises();
-
-    // 团队模式没有 solo 的 slash palette,内置 /btw 条目不会被注入;
-    // 远端(extension)列表保持原样,圆桌 composer 自己决定可用命令。
-    expect(w.find(".palette-stub").exists()).toBe(false);
-    expect(w.findComponent(CommandPaletteStub).exists()).toBe(false);
   });
 
   it("injects /btw when the remote list has no btw entry", async () => {
