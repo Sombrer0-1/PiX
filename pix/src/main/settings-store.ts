@@ -1,11 +1,13 @@
 /**
  * GUI Settings Store
  *
- * Persistent storage for PiX GUI settings using electron-store.
+ * Persistent storage for PiX GUI settings as JSON on disk.
+ * Replaces the former electron-store backend; file name stays pix-settings.json.
  */
 
-import Store from "electron-store";
-import { existsSync, statSync } from "fs";
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "fs";
+import { homedir } from "os";
+import { join } from "path";
 import type {
   GuiSettings,
   ProjectEnvironment,
@@ -13,6 +15,7 @@ import type {
 } from "../shared/types.js";
 
 const SCHEMA_VERSION = 4;
+const STORE_FILE = "pix-settings.json";
 const DEFAULT_WSL_SETTINGS: NonNullable<GuiSettings["wsl"]> = {
   enabled: false,
   distro: "",
@@ -32,8 +35,18 @@ const defaultSettings: GuiSettings = {
 };
 
 export interface SettingsStoreOptions {
-  /** Override the electron-store config directory (for tests). */
+  /** Override the settings config directory (for tests). */
   cwd?: string;
+}
+
+function defaultConfigDir(): string {
+  if (process.platform === "win32") {
+    return join(process.env.APPDATA || join(homedir(), "AppData", "Roaming"), "pix");
+  }
+  if (process.platform === "darwin") {
+    return join(homedir(), "Library", "Application Support", "pix");
+  }
+  return join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "pix");
 }
 
 /**
@@ -69,15 +82,58 @@ function migrateProjectInfo(entry: unknown): ProjectInfo | null {
   return { path, physicalPath, name: r.name, environment, lastOpened: r.lastOpened, sessionCount: r.sessionCount };
 }
 
+class JsonSettingsBackend {
+  private readonly filePath: string;
+  private data: Partial<GuiSettings>;
+
+  constructor(cwd: string) {
+    mkdirSync(cwd, { recursive: true });
+    this.filePath = join(cwd, STORE_FILE);
+    this.data = this.load();
+  }
+
+  private load(): Partial<GuiSettings> {
+    if (!existsSync(this.filePath)) return {};
+    try {
+      const raw = JSON.parse(readFileSync(this.filePath, "utf8")) as unknown;
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+      return raw as Partial<GuiSettings>;
+    } catch {
+      return {};
+    }
+  }
+
+  private flush(): void {
+    writeFileSync(this.filePath, `${JSON.stringify(this.data, null, 2)}\n`, "utf8");
+  }
+
+  get store(): Partial<GuiSettings> {
+    return this.data;
+  }
+
+  get<K extends keyof GuiSettings>(key: K): GuiSettings[K] {
+    if (Object.hasOwn(this.data, key)) {
+      return this.data[key] as GuiSettings[K];
+    }
+    return defaultSettings[key];
+  }
+
+  set<K extends keyof GuiSettings>(key: K, value: GuiSettings[K]): void {
+    this.data[key] = value;
+    this.flush();
+  }
+
+  delete<K extends keyof GuiSettings>(key: K): void {
+    delete this.data[key];
+    this.flush();
+  }
+}
+
 export class SettingsStore {
-  private store: Store<GuiSettings>;
+  private store: JsonSettingsBackend;
 
   constructor(options?: SettingsStoreOptions) {
-    this.store = new Store<GuiSettings>({
-      name: "pix-settings",
-      defaults: defaultSettings,
-      cwd: options?.cwd,
-    });
+    this.store = new JsonSettingsBackend(options?.cwd ?? defaultConfigDir());
     this.migrate();
   }
 
@@ -135,7 +191,7 @@ export class SettingsStore {
 
   getAll(): GuiSettings {
     this.pruneMissingRecentProjects();
-    return this.store.store;
+    return { ...defaultSettings, ...this.store.store };
   }
 
   get<K extends keyof GuiSettings>(key: K): GuiSettings[K] {

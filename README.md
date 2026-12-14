@@ -1,11 +1,11 @@
 # PiX
 
-PiX 是一个基于 Pi 的编码代理，提供终端命令 `pix` 和 Electron 桌面应用。两端的 Solo 会话共用模型配置、文件与 Shell 工具、MCP、原生子代理、workflow、Ralph、Plan 和 Todo。Team 圆桌和 Computer Use 由桌面应用提供。
+PiX 是一个基于 Pi 的编码代理，提供终端命令 `pix` 以及 Vue 前端与 Node 后端骨架。Solo 会话共用模型配置、文件与 Shell 工具、MCP、原生子代理、workflow、Ralph、Plan 和 Todo。Electron 桌面壳与安装包构建已移除；网页前端与 HTTP 接入仍在后续步骤。
 
 ## 技术栈
 
 - **前端**: Vue 3 + Vuetify 3 + Pinia + Vue Router
-- **桌面框架**: Electron
+- **后端运行时**: Node.js（原 Electron main 进程能力）
 - **构建工具**: Vite + TypeScript
 - **AI 后端**: Pi Agent Core (支持 OpenAI、Anthropic、Google 等多模型)
 

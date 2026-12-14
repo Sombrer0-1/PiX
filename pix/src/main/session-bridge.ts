@@ -2,7 +2,6 @@ import { createHash } from "crypto";
 import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeFileSync } from "fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "path";
 import { lockSync } from "proper-lockfile";
-import { shell } from "electron";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import {
 	completeSimple,

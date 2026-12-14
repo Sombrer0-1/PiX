@@ -1,5 +1,5 @@
-/** User-facing copy when the Electron preload bridge is missing (e.g. bare Vite). */
-export const DESKTOP_API_UNAVAILABLE = "应用接口不可用，请从 PiX 桌面端打开";
+/** User-facing copy when the backend API bridge is missing (e.g. bare Vite without a host). */
+export const DESKTOP_API_UNAVAILABLE = "应用接口不可用，后端桥接尚未连接";
 
 export function isDesktopApiAvailable(): boolean {
   return typeof window !== "undefined" && !!window.pixApi;

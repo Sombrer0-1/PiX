@@ -10,10 +10,15 @@
 import { createReadStream, existsSync, readFileSync, rmSync } from "fs";
 import { createInterface } from "readline";
 import { isAbsolute, join, relative, resolve } from "path";
-import { BrowserWindow, ipcMain, shell, type IpcMainInvokeEvent } from "electron";
 import { getAgentDir, type AgentSessionEvent } from "@earendil-works/pi-coding-agent";
-import electronUpdater from "electron-updater";
 import { selectChatFiles, selectProjectDirectory, selectSessionFile } from "./file-dialogs.js";
+import {
+  ipcMain,
+  openExternal,
+  openPath,
+  type IpcInvokeEvent,
+  type WindowLike,
+} from "./host.js";
 import { resolveProjectLocation } from "@earendil-works/pix-runtime/execution-context.js";
 import { createGitStatusService } from "./git/git-status-service.js";
 import { MessageUpdateCoalescer } from "./message-update-coalescer.js";
@@ -71,12 +76,10 @@ import { detectLegacyTeamSnapshot } from "./team/legacy-snapshot.js";
 import { RoundtablePersistence, SNAPSHOT_DEBOUNCE_MS } from "./team/persistence.js";
 import { WslDistroResolver } from "@earendil-works/pix-runtime/wsl/wsl-distro.js";
 
-const { autoUpdater } = electronUpdater;
-
 let handlersRegistered = false;
 let eventForwardingSetup = false;
 let eventForwardingUnsubscribes: Array<() => void> = [];
-let currentWindow: BrowserWindow | null = null;
+let currentWindow: WindowLike | null = null;
 let detachWindowStateListeners: (() => void) | null = null;
 
 const SETTING_KEYS = new Set([
@@ -303,21 +306,21 @@ function sanitizeSettings(settings: Record<string, unknown>): Partial<GuiSetting
   return sanitized;
 }
 
-function getUsableWindow(win: BrowserWindow | null | undefined): BrowserWindow | null {
+function getUsableWindow(win: WindowLike | null | undefined): WindowLike | null {
   return win && !win.isDestroyed() ? win : null;
 }
 
-function getWindowFromEvent(event: IpcMainInvokeEvent): BrowserWindow | null {
-  return getUsableWindow(BrowserWindow.fromWebContents(event.sender)) ?? getUsableWindow(currentWindow);
+function getWindowFromEvent(_event: IpcInvokeEvent): WindowLike | null {
+  return getUsableWindow(currentWindow);
 }
 
-function sendWindowMaximizeChange(win: BrowserWindow, maximized: boolean): void {
+function sendWindowMaximizeChange(win: WindowLike, maximized: boolean): void {
   if (!win.isDestroyed()) {
     win.webContents.send("window-maximize-change", maximized);
   }
 }
 
-function setCurrentWindow(win: BrowserWindow): void {
+function setCurrentWindow(win: WindowLike): void {
   currentWindow = win;
   detachWindowStateListeners?.();
 
@@ -429,7 +432,7 @@ async function writeLegacySnapshotAck(physicalCwd: string): Promise<void> {
 }
 
 export function registerIpcHandlers(
-  win: BrowserWindow,
+  win: WindowLike,
   singleSessionBridge: SessionBridge,
   teamLeaderSessionBridge: SessionBridge,
   settingsStore: SettingsStore,
@@ -439,7 +442,7 @@ export function registerIpcHandlers(
 ): void {
   setCurrentWindow(win);
 
-  // Prevent duplicate registration (e.g. macOS activate)
+  // Prevent duplicate registration (e.g. remount / reconnect)
   if (handlersRegistered) {
     return;
   }
@@ -449,15 +452,10 @@ export function registerIpcHandlers(
   // File Dialogs
   // =========================================================================
 
-  // File dialogs: resolve the calling window from event.sender so the
-  // handler works after macOS window close/reopen (where the original `win`
-  // captured at registration time may be destroyed).
-  ipcMain.handle("select-project", async (event) => {
-    const callerWin = BrowserWindow.fromWebContents(event.sender);
-    if (!callerWin) {
-      return null;
-    }
-    return selectProjectDirectory(callerWin);
+  // Native desktop dialogs were removed with Electron; stubs keep the IPC
+  // channel names so a later web UI can replace them.
+  ipcMain.handle("select-project", async () => {
+    return selectProjectDirectory();
   });
 
   // select-pi-path is kept for backward compat, but now just opens a file dialog
@@ -466,16 +464,12 @@ export function registerIpcHandlers(
     return null; // No longer needed with direct integration.
   });
 
-  ipcMain.handle("select-session-file", async (event) => {
-    const callerWin = BrowserWindow.fromWebContents(event.sender);
-    if (!callerWin) return null;
-    return selectSessionFile(callerWin);
+  ipcMain.handle("select-session-file", async () => {
+    return selectSessionFile();
   });
 
-  ipcMain.handle("select-chat-files", async (event) => {
-    const callerWin = BrowserWindow.fromWebContents(event.sender);
-    if (!callerWin) return [];
-    return selectChatFiles(callerWin);
+  ipcMain.handle("select-chat-files", async () => {
+    return selectChatFiles();
   });
 
   // =========================================================================
@@ -759,7 +753,7 @@ export function registerIpcHandlers(
       // The isProjectLocationLike guard already ran in ipc-git-adapters, so
       // physicalPath is only read for locations that passed it.
       const loc = location as ProjectLocation;
-      const result = await shell.openPath(loc.physicalPath);
+      const result = await openPath(loc.physicalPath);
       if (result) {
         console.warn("[ipc] Failed to open project folder:", result);
         return { success: false, error: result };
@@ -963,41 +957,22 @@ export function registerIpcHandlers(
   });
 
   // =========================================================================
-  // Auto Update
+  // Auto Update (desktop updater removed with Electron)
   // =========================================================================
 
   ipcMain.handle("check-for-updates", async () => {
-    try {
-      const result = await autoUpdater.checkForUpdates();
-      const currentVersion = autoUpdater.currentVersion.version;
-      if (!result) {
-        return { success: true, hasUpdate: false, currentVersion };
-      }
-      const latestVersion = result.updateInfo.version;
-      return {
-        success: true,
-        hasUpdate: latestVersion !== currentVersion,
-        currentVersion,
-        latestVersion,
-        releaseNotes: result.updateInfo.releaseNotes,
-        releaseDate: result.updateInfo.releaseDate,
-      };
-    } catch (err) {
-      return { success: false, error: err instanceof Error ? err.message : String(err) };
-    }
+    return {
+      success: false,
+      error: "Auto-update is unavailable without the desktop shell",
+    };
   });
 
   ipcMain.handle("download-update", async () => {
-    try {
-      await autoUpdater.downloadUpdate();
-      return { success: true };
-    } catch (err) {
-      return { success: false, error: err instanceof Error ? err.message : String(err) };
-    }
+    return { success: false, error: "Auto-update is unavailable without the desktop shell" };
   });
 
   ipcMain.handle("install-update", () => {
-    autoUpdater.quitAndInstall();
+    // no-op
   });
 
   // =========================================================================
@@ -1006,10 +981,7 @@ export function registerIpcHandlers(
 
   ipcMain.handle("open-external", async (_event, url: string) => {
     try {
-      const parsed = new URL(url);
-      if (parsed.protocol === "http:" || parsed.protocol === "https:" || parsed.protocol === "mailto:") {
-        await shell.openExternal(url);
-      }
+      await openExternal(url);
     } catch (err) {
       console.error("[ipc] Failed to open external URL:", url, err);
     }
@@ -1293,7 +1265,7 @@ type TeamSeatEvent = Extract<TeamEvent, { type: "seat_event" }>;
  * after all windows close and `activate` creates a new window).
  */
 export function setupEventForwarding(
-  getWin: () => BrowserWindow | null,
+  getWin: () => WindowLike | null,
   singleSessionBridge: SessionBridge,
   teamLeaderSessionBridge: SessionBridge,
   teamManager: TeamManager,
