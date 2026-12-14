@@ -23,28 +23,6 @@ export interface ProjectLocationInput {
   name?: string;
 }
 
-// ============================================================================
-// WSL settings & distro metadata
-// ============================================================================
-
-export interface WslSettings {
-  enabled: boolean;
-  distro: string;
-  defaultCwd: string;
-}
-
-export interface WslDistroInfo {
-  name: string;
-  state: string;
-  version: number;
-  isDefault: boolean;
-}
-
-export interface WslDistroListResult {
-  distros: WslDistroInfo[];
-  diagnostic?: string;
-}
-
 export type ResolveProjectLocationResult =
   | { success: true; location: ProjectLocation }
   | { success: false; error: string };

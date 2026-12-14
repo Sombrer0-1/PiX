@@ -51,7 +51,7 @@ export interface RpcTransport {
   mcpListResources: (serverName?: string) => Promise<McpResourceInfo[]>;
   mcpReadResource: (serverName: string | undefined, uri: string) => Promise<McpResourceContent>;
   setGuiSettings: (settings: Partial<GuiSettings>) => Promise<{ success: boolean }>;
-  /** Execution environment of the active runtime (team leader preferred over single). */
+  /** Execution environment of the active runtime. */
   getExecutionEnvironment: () => Promise<ExecutionEnvironmentInfo | null>;
 }
 
@@ -571,10 +571,7 @@ export function createRpcClient(transport: RpcTransport, label: string) {
     isStreaming: computed(() => sessionState.value?.isStreaming ?? false),
     stopRequested: computed(() => stopRequested.value),
     executionEnvironment: computed(() => executionEnvironment.value),
-    // Connection state consumes the execution environment: a WSL backend only
-    // reports ready after warm-up completes, so a running session whose
-    // environment is explicitly not ready is still connecting. Windows
-    // environments carry no ready flag and remain connected once running.
+    // Connected once the session status is running.
     isConnected: computed(() => {
       if (piStatus.value !== "running") return false;
       const env = executionEnvironment.value;

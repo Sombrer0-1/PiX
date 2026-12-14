@@ -7,7 +7,7 @@ import type { LiveSessionInfo } from "@shared/types";
  * the pi-sessions-state channel (detach/attach/state-change/finalize);
  * `subscribeLiveSessions` also pulls the current snapshot once so a remount
  * converges without waiting for the next broadcast. App-wide singleton: the
- * active session is never listed, and the team bridge never backgrounds.
+ * active session is never listed.
  */
 const liveSessions = ref<Map<string, LiveSessionInfo>>(new Map());
 let unsubscribe: (() => void) | null = null;

@@ -204,9 +204,7 @@ watch(() => false, () => {
       </div>
     </div>
 
-    <!-- Token stats card. Team mode aggregates the roundtable (H17): per-seat
-         totals from team-store metrics, host runtime usage excluded; the
-         per-seat breakdown lives in the roundtable cost strip. -->
+    <!-- Token stats card for the current session. -->
     <div class="info-card">
       <div class="card-title-row">
         <span class="card-title">Token 用量</span>
@@ -266,8 +264,7 @@ watch(() => false, () => {
             <span class="mcp-server-name">{{ server.name }}</span>
             <span class="mcp-server-meta">失败</span>
           </div>
-          <!-- The concrete error (e.g. the WSL stdio-disabled message) is shown
-               inline, not folded into a generic startup failure. -->
+          <!-- The concrete error is shown inline, not folded into a generic startup failure. -->
           <div v-if="server.error" class="mcp-server-error">{{ server.error }}</div>
         </div>
         <div
@@ -283,7 +280,7 @@ watch(() => false, () => {
       </div>
     </div>
 
-    <!-- Background shell tasks (local only; agent-task UI removed in lite) -->
+    <!-- Background shell tasks -->
     <div v-if="backgroundTasks.length > 0" class="info-card">
       <div class="card-title-row">
         <span class="card-title">Shell 后台任务</span>
@@ -445,7 +442,6 @@ watch(() => false, () => {
   line-height: 1.4;
 }
 
-/* 团队模式：这张卡是圆桌合计，不是 host 会话用量。 */
 .card-scope-note,
 .protocol-hint-text {
   font-size: 13px;

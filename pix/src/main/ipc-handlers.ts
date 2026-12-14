@@ -424,12 +424,6 @@ export function registerIpcHandlers(
 
   registerTodoIpcHandlers(ipcMain, () => singleSessionBridge.getTodoController());
 
-  // Workflow IPC removed in lite build.
-
-  // Agent-task IPC removed in lite build.
-
-  // Computer-use IPC removed in lite build.
-
   // =========================================================================
   // Git Workdir Commands (PiX 1.5.0; read-only git status + open folder,
   // design plan §4.3.4)
@@ -447,10 +441,6 @@ export function registerIpcHandlers(
   });
 
   // =========================================================================
-  // Team Commands
-  // =========================================================================
-
-  // =========================================================================
   // Active user-input snapshot (remount catch-up)
   // =========================================================================
 
@@ -465,9 +455,7 @@ export function registerIpcHandlers(
   ipcMain.handle("list-sessions", async (_event, location: unknown) => {
     if (!isProjectLocation(location)) return [];
     try {
-      // Route through SessionBridge so SessionInfo.cwd is translated back to
-      // the logical path in WSL mode (wsl_plan.md §4.8). The bridge lists from
-      // disk and does not require an active session.
+      // The bridge lists from disk and does not require an active session.
       return await singleSessionBridge.listSessions(location);
     } catch (err) {
       console.error("[ipc] Error listing sessions:", err);

@@ -107,7 +107,7 @@ async function cancelRetry(): Promise<void> {
 // Composer state. inputText/attachments live in the composer draft store so
 // they survive CenterPanel unmounts; the textarea binds v-model="inputText"
 // and no code writes its DOM value. Drafts are per session file so switching
-// session / project / solo-team does not leak the previous input.
+// session / project does not leak the previous input.
 const composerStore = useComposerStore();
 const { inputText, attachments } = storeToRefs(composerStore);
 watch(
@@ -946,7 +946,7 @@ function autoResize(): void {
   }
 }
 
-// New-session onboarding (solo composer only — the team surface has its own
+// New-session onboarding hints for the composer.
 const onboardingHints = [
   { icon: "mdi-code-braces", label: "开发功能", prompt: "实现一个范围明确的功能，并通过测试进行验证。" },
   { icon: "mdi-bug-outline", label: "修复问题", prompt: "查明这个问题的原因，完成修复并说明改动。" },
@@ -1097,7 +1097,7 @@ function sendQuickStart(prompt: string): void {
             <PlanCard />
           </div>
         </div>
-        <!-- 浮动导航（TeamTimeline 同款 absolute 定位）：距顶/距底超过阈值时出现。 -->
+        <!-- 浮动导航：距顶/距底超过阈值时出现。 -->
         <button
           v-if="sessionViewMode === 'session' && !isNearTop"
           type="button"

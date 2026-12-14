@@ -8,7 +8,7 @@
  *   (file scope containment, dependency DAG, 1.4.0 version gate).
  * - canonicalizeLogicalPath: lexical + canonical containment against the
  *   logical workspace root, reusing isPathInsideCwd and the backend mutation
- *   key / host realpath (case-folded on Windows, case-sensitive under WSL).
+ *   key / host realpath (case-folded).
  * - detectFileDeviation / detectCommandDeviation: classify observable
  *   file_change / bash events against the current step scope.
  *
@@ -125,8 +125,7 @@ export async function validatePlanDraft(
   context: PlanValidationContext,
 ): Promise<PlanValidationResult> {
   const fieldErrors: Array<{ path: string; message: string }> = [];
-  const isWsl = context.project.environment.kind === "wsl";
-  const pathStyle = isWsl ? pathPosix : pathWin32;
+  const pathStyle = pathWin32;
 
   if (typeof draft.title !== "string" || draft.title.trim() === "") {
     fieldErrors.push({ path: "title", message: "title must be a non-empty string." });
@@ -173,6 +172,7 @@ export async function validatePlanDraft(
       }
       if (!isOneOf(step.executionTarget, STEP_EXECUTION_TARGETS)) {
         fieldErrors.push({ path: `${prefix}.executionTarget`, message: `invalid executionTarget "${String(step.executionTarget)}".` });
+      }
       if (!isOneOf(step.risk, STEP_RISKS)) {
         fieldErrors.push({ path: `${prefix}.risk`, message: `invalid risk "${String(step.risk)}".` });
       }
@@ -214,7 +214,7 @@ export async function validatePlanDraft(
   // File scope semantics are async (filesystem/backend stats); they run for
   // every declared file of every step so the model receives the full
   // field-error set.
-  const pathErrors = await validateFilePaths(steps, context, pathStyle, isWsl);
+  const pathErrors = await validateFilePaths(steps, context, pathStyle);
   fieldErrors.push(...pathErrors);
 
   if (fieldErrors.length > 0) {
@@ -303,13 +303,11 @@ function validateDependsOn(
 async function validateFilePaths(
   steps: SubmitUserPlanParams["steps"],
   context: PlanValidationContext,
-  pathStyle: typeof pathWin32 | typeof pathPosix,
-  isWsl: boolean,
+  pathStyle: typeof pathWin32,
 ): Promise<Array<{ path: string; message: string }>> {
   const errors: Array<{ path: string; message: string }> = [];
   const pathContext: PlanPathContext = {
     logicalCwd: context.logicalCwd,
-    isWsl,
     executionBackend: context.executionBackend,
   };
   for (const [index, step] of steps.entries()) {
@@ -343,7 +341,7 @@ async function validateFilePaths(
         errors.push({ path: `${prefix}.operation`, message: `invalid operation "${String(file.operation)}".` });
       }
       const resolved = pathStyle.resolve(context.logicalCwd, rawPath);
-      if (!isLogicalPathInsideCwd(resolved, context.logicalCwd, isWsl)) {
+      if (!isLogicalPathInsideCwd(resolved, context.logicalCwd)) {
         errors.push({ path: `${prefix}.path`, message: `path "${rawPath}" escapes the workspace.` });
         continue;
       }
@@ -362,49 +360,33 @@ async function validateFilePaths(
 
 export interface PlanPathContext {
   logicalCwd: string;
-  isWsl: boolean;
   executionBackend?: ExecutionBackend;
 }
 
 export interface CanonicalLogicalPath {
   /** Normalized absolute logical path. */
   absolutePath: string;
-  /** Canonical comparison key: Windows lowercase (realpath + case fold), WSL preserves case. */
+  /** Canonical comparison key: realpath + case fold. */
   comparisonKey: string;
   insideWorkspace: boolean;
   /** false = the path does not exist; only its nearest existing ancestor was canonicalized. */
   canonicalized: boolean;
 }
 
-function pathStyleFor(isWsl: boolean): typeof pathWin32 | typeof pathPosix {
-  return isWsl ? pathPosix : pathWin32;
+function pathStyleFor(): typeof pathWin32 {
+  return pathWin32;
 }
 
 /**
  * Lexical workspace containment. Windows folds case before path.relative so
  * `E:\DEV\PI` vs `E:\develop\pi` is not rejected before the canonical pass.
  */
-function isLogicalPathInsideCwd(path: string, cwd: string, isWsl: boolean): boolean {
-  if (isWsl) {
-    return isPathInsideCwd(path, cwd, { posix: true });
-  }
+function isLogicalPathInsideCwd(path: string, cwd: string): boolean {
   return isPathInsideCwd(path.toLowerCase(), cwd.toLowerCase(), { posix: false });
 }
 
-/** Existence probe in the runtime namespace (WSL uses the backend, Windows the host fs). */
-async function existsLogical(absolutePath: string, context: PlanPathContext): Promise<boolean> {
-  const backend = context.executionBackend;
-  if (context.isWsl) {
-    if (backend?.ls?.exists) {
-      try {
-        return Boolean(await backend.ls.exists(absolutePath));
-      } catch {
-        return false;
-      }
-    }
-    // Degraded mode without a backend: cannot probe the Linux namespace.
-    return true;
-  }
+/** Existence probe on the local host filesystem. */
+async function existsLogical(absolutePath: string, _context: PlanPathContext): Promise<boolean> {
   try {
     return existsSync(absolutePath);
   } catch {
@@ -413,18 +395,7 @@ async function existsLogical(absolutePath: string, context: PlanPathContext): Pr
 }
 
 /** Directory probe in the runtime namespace. */
-async function isDirectoryLogical(absolutePath: string, context: PlanPathContext): Promise<boolean> {
-  const backend = context.executionBackend;
-  if (context.isWsl) {
-    if (backend?.ls?.stat) {
-      try {
-        return Boolean((await backend.ls.stat(absolutePath)).isDirectory());
-      } catch {
-        return false;
-      }
-    }
-    return false;
-  }
+async function isDirectoryLogical(absolutePath: string, _context: PlanPathContext): Promise<boolean> {
   try {
     return existsSync(absolutePath) && statSync(absolutePath).isDirectory();
   } catch {
@@ -432,22 +403,8 @@ async function isDirectoryLogical(absolutePath: string, context: PlanPathContext
   }
 }
 
-/** Canonical identity of an EXISTING path: WSL mutation key (Linux realpath), Windows realpath + case fold. */
-async function canonicalKeyOfExisting(absolutePath: string, context: PlanPathContext): Promise<string> {
-  const backend = context.executionBackend;
-  if (context.isWsl) {
-    if (backend?.paths?.getMutationKey) {
-      try {
-        const key = await backend.paths.getMutationKey(absolutePath);
-        if (typeof key === "string" && key !== "") {
-          return key;
-        }
-      } catch {
-        // fall through to the unmodified path
-      }
-    }
-    return absolutePath;
-  }
+/** Canonical identity of an EXISTING path: host realpath + case fold. */
+async function canonicalKeyOfExisting(absolutePath: string, _context: PlanPathContext): Promise<string> {
   try {
     return realpathSync(absolutePath).toLowerCase();
   } catch {
@@ -458,8 +415,8 @@ async function canonicalKeyOfExisting(absolutePath: string, context: PlanPathCon
 /**
  * Canonicalize one absolute logical path against the workspace root.
  * Lexically out-of-workspace paths are rejected immediately; otherwise the
- * nearest EXISTING ancestor is canonicalized (backend mutation key on WSL,
- * host realpath + case fold on Windows) and the remaining segments are
+ * nearest EXISTING ancestor is canonicalized (host realpath + case fold)
+ * and the remaining segments are
  * appended, so a declared path whose symlinked ancestor escapes the workspace
  * can never hide behind an unresolved tail. The workspace root itself is
  * canonicalized the same way and a second containment test runs on the keys.
@@ -468,14 +425,14 @@ export async function canonicalizeLogicalPath(
   path: string,
   context: PlanPathContext,
 ): Promise<CanonicalLogicalPath> {
-  const pathStyle = pathStyleFor(context.isWsl);
+  const pathStyle = pathStyleFor();
   const normalized = pathStyle.normalize(path);
 
   // Lexical containment (first line of defense; no fs access).
-  if (!isLogicalPathInsideCwd(normalized, context.logicalCwd, context.isWsl)) {
+  if (!isLogicalPathInsideCwd(normalized, context.logicalCwd)) {
     return {
       absolutePath: normalized,
-      comparisonKey: context.isWsl ? normalized : normalized.toLowerCase(),
+      comparisonKey: normalized.toLowerCase(),
       insideWorkspace: false,
       canonicalized: false,
     };
@@ -495,7 +452,7 @@ export async function canonicalizeLogicalPath(
   const comparisonKey = remaining === "" ? prefixKey : pathStyle.join(prefixKey, remaining);
 
   const workspaceKey = await canonicalKeyOfExisting(context.logicalCwd, context);
-  const insideWorkspace = isKeyInside(workspaceKey, comparisonKey, context.isWsl);
+  const insideWorkspace = isKeyInside(workspaceKey, comparisonKey);
 
   return {
     absolutePath: normalized,
@@ -506,11 +463,11 @@ export async function canonicalizeLogicalPath(
 }
 
 /** Key containment; both keys are already normalized (Windows lowercased). */
-function isKeyInside(containerKey: string, candidateKey: string, isWsl: boolean): boolean {
+function isKeyInside(containerKey: string, candidateKey: string): boolean {
   if (candidateKey === containerKey) {
     return true;
   }
-  const separator = isWsl ? "/" : "\\";
+  const separator = "\\";
   const prefix = containerKey.endsWith(separator) ? containerKey : `${containerKey}${separator}`;
   return candidateKey.startsWith(prefix);
 }
@@ -543,7 +500,7 @@ export async function detectFileDeviation(
     console.warn("[plan-deviation] file_change with empty path; recorded as diagnostic only");
     return null;
   }
-  const pathStyle = pathStyleFor(context.isWsl);
+  const pathStyle = pathStyleFor();
   const absolute = pathStyle.resolve(context.logicalCwd, rawPath);
   const canonical = await canonicalizeLogicalPath(absolute, context);
   if (!canonical.insideWorkspace) {
@@ -562,7 +519,7 @@ export async function detectFileDeviation(
     const declaredCanonical = await canonicalizeLogicalPath(declaredAbsolute, context);
     const directoryScope = await isDeclaredDirectory(declared, declaredAbsolute, context);
     if (directoryScope) {
-      if (isKeyInside(declaredCanonical.comparisonKey, canonical.comparisonKey, context.isWsl)) {
+      if (isKeyInside(declaredCanonical.comparisonKey, canonical.comparisonKey)) {
         return null;
       }
     } else if (declaredCanonical.comparisonKey === canonical.comparisonKey) {

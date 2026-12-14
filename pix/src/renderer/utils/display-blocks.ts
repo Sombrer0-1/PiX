@@ -199,12 +199,6 @@ function isLegacyInternalNotificationText(text: string): boolean {
   });
 }
 
-/**
- * Compact note for a steered <teammate-message>. Unreachable for closed
- * envelopes: `isLegacyInternalNotificationText` returns first and hides them.
- * Kept so a future non-envelope teammate payload can reuse the formatter.
- */
-
 function parseEmbeddedFileBlocks(text: string): { text: string; attachments: ChatMessageAttachment[] } {
   const attachments: ChatMessageAttachment[] = [];
   const stripped = text.replace(/<file name="([^"]*)">\r?\n?([\s\S]*?)\r?\n?<\/file>\r?\n?/g, (_match, path, content) => {

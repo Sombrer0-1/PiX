@@ -12,7 +12,7 @@ import type {
  * These mirror the Pi RPC protocol types.
  */
 
-// Project location, WSL settings and GuiSettings live in project-location.ts
+// Project location and GuiSettings live in project-location.ts
 // (a leaf module) and are re-exported here so existing `from "../shared/types"`
 // imports keep working. See project-location.ts for the rationale. Only the
 // types used by other declarations in this file are imported; the rest are
@@ -135,8 +135,7 @@ export interface RpcSessionState {
   goal?: ThreadGoal;
   /**
    * Execution environment of the active session. Unrelated to `executionMode`
-   * (which is the approval mode). WSL sessions carry distro + logicalCwd; the
-   * renderer reads this to render the environment badge.
+   * (which is the approval mode). The lite host is always local.
    */
   executionEnvironment?: ExecutionEnvironmentInfo;
 }
@@ -236,10 +235,8 @@ export type DisplayBlock =
 
 // ProjectInfo and the project-location surface are defined in project-location.ts
 // and re-exported at the bottom of this file. SessionInfo stays here: its field
-// types are unchanged (created/modified remain ISO strings) per the WSL plan's
-// "do not change fields" note; WSL mode translates `cwd` to logical at the
-// listSessions call site, and `path` is the physical JSONL path (not shown to
-// the model).
+// types are unchanged (created/modified remain ISO strings). `path` is the
+// physical JSONL path (not shown to the model).
 
 export interface SessionInfo {
   path: string;
@@ -256,10 +253,8 @@ export interface SessionInfo {
 // GUI Settings Types
 // ============================================================================
 
-// GuiSettings is defined in project-location.ts (it references ProjectInfo and
-// WslSettings, both co-located there) and re-exported at the bottom of this
-// file. The §4.3 additions (schemaVersion, wsl) are the only shape changes;
-// takeHerEyes/defaultThinkingLevel keep their existing rich field types.
+// GuiSettings is defined in project-location.ts (it references ProjectInfo)
+// and re-exported at the bottom of this file.
 
 // ============================================================================
 // Model-initiated User Input
@@ -422,19 +417,6 @@ export interface PiSettings {
   [key: string]: unknown;
 }
 
-/** A permission request from a worker agent. */
-export interface PermissionRequest {
-  id: string;
-  teamName: string;
-  agentId: string;
-  tool: string;
-  args: Record<string, unknown>;
-  status: "pending" | "approved" | "rejected";
-  reason?: string;
-  createdAt: number;
-  updatedAt: number;
-}
-
 // ============================================================================
 // Plan IPC Types (PiX 1.4.0, design plan §4.9)
 // ============================================================================
@@ -450,7 +432,7 @@ export interface PermissionRequest {
 // ============================================================================
 //
 // These types are canonically defined in project-location.ts (a leaf module)
-// so GuiSettings can reference ProjectInfo/WslSettings without a circular
+// so GuiSettings can reference ProjectInfo without a circular
 // import. They are re-exported here to preserve the existing
 // `from "../shared/types"` import paths used across main, preload and renderer.
 
@@ -460,9 +442,6 @@ export type {
   ProjectInfo,
   ProjectLocation,
   ProjectLocationInput,
-  WslSettings,
-  WslDistroInfo,
-  WslDistroListResult,
   ResolveProjectLocationResult,
   ExecutionEnvironmentInfo,
   ThinkingLevel,

@@ -10,7 +10,7 @@
  * full PlanRuntimeSnapshot CustomEntry and emits controller events; product
  * events go through the injected collector.
  *
- * 1.4.1 scope gates (locked): release "1.4.2" (subagent_background allowed),
+ * 1.4.1 scope gates (locked): release "1.4.2",
  * task-group fields (waitingTaskGroupId/consumedTaskGroupId/
  * consumedTaskSummary, pendingTaskLinkReleases) with two-phase consumption,
  * session-close keeps task-linked waiting steps. 1.4.2 (R4): task-linked
@@ -111,7 +111,7 @@ export interface PlanUserRequest {
 export type StepDelegateResult =
   | { stepId: string; status: "result"; summary: string; deviations?: PlanDeviation[]; groupId?: string }
   | { stepId: string; status: "failed"; summary: string; deviations?: PlanDeviation[]; groupId?: string }
-  | { stepId: string; status: "backgrounded"; groupId: string; taskIds: string[] }; // 1.4.1 起返回；最小 link，不让 Plan 层依赖 AgentTask UI 类型
+  | { stepId: string; status: "backgrounded"; groupId: string; taskIds: string[] };
 
 /**
  * One observable file change of a Plan-linked background task (1.4.1); the
@@ -782,11 +782,7 @@ export class PlanController {
     this._snapshot.updatedAt = Date.now();
     this._commit("plan_step_running");
     this._bindSessionEvents();
-    if (step.executionTarget === "parent") {
-      await this._triggerExecutionTurn(step);
-    } else {
-      await this._delegateStep(step);
-    }
+    await this._triggerExecutionTurn(step);
     return { ok: true };
   }
 
@@ -1649,11 +1645,7 @@ export class PlanController {
     if (isStart) {
       this._recordEvent("plan_execution_started", { version, status: "executing" });
     }
-    if (next.executionTarget === "parent") {
-      await this._triggerExecutionTurn(next);
-      return { ok: true };
-    }
-    await this._delegateStep(next);
+    await this._triggerExecutionTurn(next);
     return { ok: true };
   }
 
@@ -1706,17 +1698,6 @@ export class PlanController {
   }
 
 
-  /** Lite build rejects subagent steps; keep a tiny failure path for legacy plans. */
-  private async _delegateStep(step: PlanStep): Promise<void> {
-    const plan = this._snapshot.plan!;
-    step.status = "failed";
-    step.waitingReason = "";
-    step.waitingTaskGroupId = undefined;
-    this._commitStep(plan, step, "plan_step_failed");
-    this._afterStepFailed();
-  }
-
-
   /** After a step completed: completion check, else inject the next step. */
   private _afterStepCompleted(): void {
     if (this._snapshot.phase !== "executing") {
@@ -1739,15 +1720,9 @@ export class PlanController {
     }
     const next = this._pickNextStep();
     if (next) {
-      if (next.executionTarget === "parent") {
-        void this._triggerExecutionTurn(next).catch((err) => {
-          console.warn("[PlanController] failed to inject next step:", err);
-        });
-      } else {
-        void this._delegateStep(next).catch((err) => {
-          console.warn("[PlanController] failed to delegate next step:", err);
-        });
-      }
+      void this._triggerExecutionTurn(next).catch((err) => {
+        console.warn("[PlanController] failed to inject next step:", err);
+      });
     }
   }
 
@@ -1997,7 +1972,6 @@ export class PlanController {
     const execution = this._ctx.getExecutionContext();
     return {
       logicalCwd: execution.logicalCwd,
-      isWsl: execution.isWsl,
       executionBackend: execution.executionBackend,
     };
   }

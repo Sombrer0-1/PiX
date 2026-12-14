@@ -20,7 +20,7 @@ import type {
 } from "@/types/rpc";
 import type { CustomApi, CustomProviderConfig, FetchProviderModelsResult } from "@shared/custom-providers";
 
-/** Solo-only workspace RPC facade (team mode removed). */
+/** Workspace RPC facade for the solo session. */
 export function useWorkspaceRpc() {
   const singleRpc = useRpc();
 

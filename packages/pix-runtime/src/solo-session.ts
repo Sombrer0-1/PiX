@@ -83,7 +83,7 @@ export async function setSessionAcp(session: AgentSession, enabled: boolean): Pr
 }
 
 /**
- * Create a single-agent session without subagent / workflow / ralph / agent-task tools.
+ * Create a single-agent session.
  * Plan and Todo tools remain available for collaborative writing.
  */
 export async function createSoloSession(options: SoloSessionOptions): Promise<SoloSession> {
@@ -91,7 +91,7 @@ export async function createSoloSession(options: SoloSessionOptions): Promise<So
   const { agentDir, sessionManager } = sessionOptions;
   const authStorage = sessionOptions.authStorage ?? AuthStorage.create(join(agentDir, "auth.json"));
   const modelRegistry = sessionOptions.modelRegistry ?? ModelRegistry.create(authStorage, join(agentDir, "models.json"));
-  // Lite host is always local filesystem (WSL execution path removed).
+  // Lite host is always the local filesystem.
   const mcpAdapter = options.mcpAdapter ?? new McpAdapter({ allowStdio: true });
   const requestUserInput: RequestUserInputHandler = options.requestUserInput ?? sessionOptions.requestUserInput ??
     (async (request) => ({ id: request.id, answers: {}, cancelled: true }));
@@ -123,7 +123,6 @@ export async function createSoloSession(options: SoloSessionOptions): Promise<So
   const todoController = new TodoController(() => sessionManager.getSessionId());
 
   const suspendDelivery = (): void => {
-    // No agent-task delivery sink in lite build.
   };
 
   const close = (closeOptions: SoloSessionCloseOptions = {}): Promise<void> => {

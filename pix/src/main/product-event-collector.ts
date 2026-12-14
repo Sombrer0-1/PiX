@@ -1,8 +1,8 @@
 /**
  * Anonymous product-event collector (PiX-1.4-PLAN.md §6.3 / PRD §4.4).
  *
- * App-level singleton created by index.ts; producers (PlanController in 1.4.0,
- * AgentTaskService in 1.4.1) call record() for lifecycle milestones. Events are
+ * App-level singleton created by index.ts; PlanController calls record() for
+ * lifecycle milestones. Events are
  * accumulated in memory and flushed to a rolling local baseline log at
  * `<agentDir>/product-events.log`; the first release never sends events over
  * the network.

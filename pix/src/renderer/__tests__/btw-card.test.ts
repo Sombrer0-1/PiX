@@ -5,11 +5,11 @@
  * mode bypass / usage + over-long hints), the useBtw state machine
  * (loading -> answered / failed, aborted discard, retry, close, destroy on
  * sendMessage, elapsed timer), paletteCommands merge (solo injects a local
- * builtin /btw entry and dedupes; team does not inject), and the BtwCard
+ * builtin /btw entry and dedupes), and the BtwCard
  * render contract (title / footer format / retry button).
  *
  * The component tree talks to main only through window.pixApi (btwAsk /
- * btwCancel plus the plan/workflow/chat channels) and the mocked composables
+ * btwCancel plus the plan/chat channels) and the mocked composables
  * / stores, so no Electron runtime is loaded.
  */
 
@@ -182,8 +182,6 @@ let btwAsk: ReturnType<typeof vi.fn>;
 let btwCancel: ReturnType<typeof vi.fn>;
 let sendPlanCommand: ReturnType<typeof vi.fn>;
 let onPlanEvent: ReturnType<typeof vi.fn>;
-let sendWorkflowCommand: ReturnType<typeof vi.fn>;
-let onWorkflowEvent: ReturnType<typeof vi.fn>;
 let selectChatFiles: ReturnType<typeof vi.fn>;
 let planEventCallback: ((event: unknown) => void) | null;
 let wrapper: ReturnType<typeof mount> | undefined;
@@ -197,16 +195,12 @@ function installPixApiMock(): void {
     planEventCallback = callback;
     return () => {};
   });
-  sendWorkflowCommand = vi.fn().mockResolvedValue({ success: true, data: [] });
-  onWorkflowEvent = vi.fn(() => () => {});
   selectChatFiles = vi.fn().mockResolvedValue([]);
   window.pixApi = {
     btwAsk,
     btwCancel,
     sendPlanCommand,
     onPlanEvent,
-    sendWorkflowCommand,
-    onWorkflowEvent,
     sendTodoCommand: vi.fn().mockResolvedValue({ success: true }),
     onTodoEvent: vi.fn(() => () => {}),
     selectChatFiles,

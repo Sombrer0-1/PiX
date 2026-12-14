@@ -248,8 +248,6 @@ const vuetify = createVuetify({
 
 let sendPlanCommand: ReturnType<typeof vi.fn>;
 let onPlanEvent: ReturnType<typeof vi.fn>;
-let sendWorkflowCommand: ReturnType<typeof vi.fn>;
-let onWorkflowEvent: ReturnType<typeof vi.fn>;
 let onTodoEvent: ReturnType<typeof vi.fn>;
 let selectChatFiles: ReturnType<typeof vi.fn>;
 let planEventCallback: ((event: PlanEvent) => void) | null;
@@ -264,8 +262,6 @@ function installPixApiMock(): void {
     planEventCallback = callback;
     return () => {};
   });
-  sendWorkflowCommand = vi.fn().mockResolvedValue({ success: true, data: [] });
-  onWorkflowEvent = vi.fn(() => () => {});
   onTodoEvent = vi.fn((callback: (event: TodoEvent) => void) => {
     todoEventCallback = callback;
     return () => {};
@@ -274,8 +270,6 @@ function installPixApiMock(): void {
   window.pixApi = {
     sendPlanCommand,
     onPlanEvent,
-    sendWorkflowCommand,
-    onWorkflowEvent,
     sendTodoCommand: vi.fn().mockResolvedValue({ success: true }),
     onTodoEvent,
     selectChatFiles,

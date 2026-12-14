@@ -570,9 +570,8 @@ export class SessionBridge {
 	/**
 	 * 1.4.2 (R4): whole-app shutdown flag set by index.ts cleanup only. A
 	 * "quit" close is an app_shutdown ONLY when this is set; stop-pi / project
-	 * switch (start) / team-mode switch keep session_close semantics so
-	 * task-linked waiting steps survive as waiting_input+paused while the app
-	 * level task service keeps running them.
+	 * switch (start) keeps session_close semantics so task-linked waiting
+	 * steps survive as waiting_input+paused.
 	 */
 	private _appShuttingDown = false;
 	/**
@@ -600,10 +599,8 @@ export class SessionBridge {
 		const projectLocation = this._coerceLocation(location);
 		this._assertProjectDirectory(projectLocation);
 
-		// Create + warm the candidate context FIRST. On failure the previous
-		// runtime is left untouched (wsl_plan.md §4.8). For Windows this is a
-		// trivial no-backend context; for WSL it validates the distro, `test -d`
-		// the logical cwd, and warms the backend before we touch the old session.
+		// Create the candidate context FIRST. On failure the previous
+		// runtime is left untouched. The lite host uses a local no-backend context.
 		const candidateContext = await createProjectExecutionContext(projectLocation);
 
 		// Candidate succeeded: stop the old runtime and take over the new context.
@@ -661,7 +658,6 @@ export class SessionBridge {
 		this._physicalCwd = "";
 		this._logicalCwd = "";
 		// SessionBridge is the sole owner of the context/backend; release it here.
-		// Borrowed references (Team workers) never dispose.
 		await disposeProjectExecutionContext(previousContext);
 		if (hadSession) {
 			this._emitLifecycle("exit", { code: 0, signal: null, stderr: "" });
@@ -676,7 +672,7 @@ export class SessionBridge {
 	/**
 	 * 1.4.2 (R4): mark the bridge for whole-app shutdown (index.ts cleanup).
 	 * Only this path maps a "quit" close to PlanDisposeReason app_shutdown;
-	 * user-initiated stops (stop-pi / project switch / team-mode switch) stay
+	 * user-initiated stops (stop-pi / project switch) stay
 	 * session_close so task-linked waiting steps keep waiting_input+paused.
 	 */
 	markAppShuttingDown(): void {
@@ -709,8 +705,7 @@ export class SessionBridge {
 	}
 
 	/**
-	 * Borrowed execution context; callers must not dispose it. Null if no session
-	 * (wsl_plan.md §4.8).
+	 * Borrowed execution context; callers must not dispose it. Null if no session.
 	 */
 	getExecutionContext(): ProjectExecutionContext | null {
 		return this._executionContext;
@@ -742,9 +737,7 @@ export class SessionBridge {
 		const sessions = await SessionManager.list(physicalPath, sessionDir, undefined, {
 			includeAllMessagesText: false,
 		});
-		// SessionInfo.cwd is model-visible: translate the stored physical cwd back
-		// to logical in WSL mode. SessionInfo.path is the physical JSONL path and
-		// is not shown to the model (wsl_plan.md §4.8).
+		// SessionInfo.path is the physical JSONL path and is not shown to the model.
 		const displayPath = this._executionContext?.executionBackend?.paths.displayPath;
 		return sessions.map((session) => ({
 			path: session.path,
@@ -881,8 +874,7 @@ export class SessionBridge {
 
 		this._sessionManager = SessionManager.open(sessionPath, currentSessionManager.getSessionDir(), this._physicalCwd);
 		// switchSession only replaces the session manager; the context (and thus
-		// _physicalCwd/_logicalCwd/backend) is immutable for the session lifetime.
-		// A distro/cwd change requires stop + start (wsl_plan.md §4.8).
+		// _physicalCwd/_logicalCwd) is immutable for the session lifetime.
 		const result = await this._createSession(this._physicalCwd, this._sessionManager, {
 			type: "session_start",
 			reason: "resume",
@@ -1189,10 +1181,7 @@ export class SessionBridge {
 	 * models.json lock (mirrors auth-storage's acquireLockSyncWithRetry) so two
 	 * writers cannot interleave. The write is atomic (temp file + rename,
 	 * created mode 0600) and followed by chmod 0600. When a session is active
-	 * the leader registry is refreshed and its schema error returned. Team
-	 * workers hold independent registries that are NOT refreshed here, so
-	 * workersStale is set when team mode is active to let the UI prompt a
-	 * restart.
+	 * the model registry is refreshed and its schema error returned.
 	 */
 	setCustomProviders(incoming: Record<string, CustomProviderConfig>): {
 		success: boolean;
@@ -2149,8 +2138,7 @@ export class SessionBridge {
 		if (filePaths && filePaths.length > 0) {
 			const processed = await processChatFiles(filePaths, this._physicalCwd, {
 				autoResizeImages: session.settingsManager.getImageAutoResize(),
-				// WSL: translate physical attachment paths to logical so the model
-				// never sees UNC/drive letters; also skips macOS NFD probing.
+				// Optional display-path translation for attachment paths.
 				displayPath: this._executionContext?.executionBackend?.paths.displayPath,
 			});
 			if (processed.text) parts.push(processed.text);
@@ -2711,7 +2699,7 @@ export class SessionBridge {
 	/**
 	 * Stage B D2 entry point: on switch/new/fork, detach the busy active solo
 	 * session to the background instead of closing it. Returns false (caller
-	 * falls back to the historical close) when idle, team-mode, or the session
+	 * falls back to the historical close) when idle, or the session
 	 * has no persisted file to re-attach by.
 	 */
 	private _detachActiveSessionIfBusy(): boolean {
@@ -3221,9 +3209,8 @@ export class SessionBridge {
 
 	/**
 	 * Translate a session's stored cwd into the model-visible logical cwd.
-	 * Stored cwd is physical; under WSL it is converted via the active backend's
-	 * displayPath, or falls back to the location's logical path when no backend
-	 * is active. Windows returns the path unchanged.
+	 * A displayPath translator is used when present. A leftover WSL location
+	 * falls back to its logical path; local projects return the stored path.
 	 */
 	private _toLogicalCwd(
 		storedCwd: string | undefined,
@@ -3241,8 +3228,7 @@ export class SessionBridge {
 		if (!physicalPath) {
 			throw new Error("Project directory is required.");
 		}
-		// Check the host-visible physical path, but report the model-visible
-		// logical path so WSL diagnostics never leak UNC/drive letters (§9.1).
+		// Check the host-visible physical path and report location.path.
 		if (!existsSync(physicalPath)) {
 			throw new Error(`Project directory does not exist: ${location.path}`);
 		}

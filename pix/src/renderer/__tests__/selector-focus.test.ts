@@ -27,7 +27,6 @@ beforeEach(() => {
     sendPlanCommand: vi.fn().mockResolvedValue({ success: true }),
     sendTodoCommand: vi.fn().mockResolvedValue({ success: true }),
     onPlanEvent: () => () => {},
-    onWorkflowEvent: () => () => {},
     onTodoEvent: () => () => {},
   } as unknown as PixApi;
   useSessionStore().displayBlocks = [{
