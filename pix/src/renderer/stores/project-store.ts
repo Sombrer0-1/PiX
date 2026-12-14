@@ -39,7 +39,6 @@ function api(): PixApi {
       onUserInputRequest: () => () => {},
       listSessions: async () => [],
       listTeamLeaderSessions: async () => [],
-      listWslDistros: async () => ({ distros: [], diagnostic: DESKTOP_API_UNAVAILABLE }),
       resolveProjectLocation: async () => ({ success: false, error: DESKTOP_API_UNAVAILABLE }),
       windowMinimize: async () => {},
       windowMaximize: async () => {},

@@ -105,7 +105,6 @@ async function openRecentProject(project: ProjectInfo): Promise<void> {
 
 async function enterWorkspace(location: ProjectLocation): Promise<void> {
   await projectStore.openProject(toPlain(location), { loadSessions: false });
-  await window.pixApi.setWorkspaceMode(toPlain(location), "solo");
 
   const started = await rpc.startRuntime(toPlain(location));
   if (!started) {

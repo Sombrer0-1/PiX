@@ -7,7 +7,7 @@
 
 import { defineStore } from "pinia";
 import { ref, computed } from "vue";
-import type { GuiSettings, WslDistroInfo, WslSettings } from "@/types/session";
+import type { GuiSettings } from "@/types/session";
 import type { PixApi } from "../../main/preload";
 import { DESKTOP_API_UNAVAILABLE, mapDesktopApiError, sanitizeUserDiagnostic } from "../utils/desktop-api";
 
@@ -36,7 +36,6 @@ function api(): PixApi {
       onPiReady: () => () => {},
       onUserInputRequest: () => () => {},
       listSessions: async () => [],
-      listWslDistros: async () => ({ distros: [], diagnostic: DESKTOP_API_UNAVAILABLE }),
       resolveProjectLocation: async () => ({ success: false, error: DESKTOP_API_UNAVAILABLE }),
       windowMinimize: async () => {},
       windowMaximize: async () => {},
@@ -53,8 +52,6 @@ function api(): PixApi {
   return window.pixApi;
 }
 
-const DEFAULT_WSL_SETTINGS: WslSettings = { enabled: false, distro: "", defaultCwd: "/home" };
-
 export const useSettingsStore = defineStore("settings", () => {
   const settings = ref<GuiSettings>({
     theme: "light",
@@ -62,12 +59,6 @@ export const useSettingsStore = defineStore("settings", () => {
   });
   const isLoaded = ref(false);
   const loadError = ref<string | null>(null);
-
-  // WSL defaults + distro probe state. `wslDistros`/`wslDiagnostic` are filled by
-  // loadWslDistros(); an empty list with a diagnostic means WSL is unavailable.
-  const wslDistros = ref<WslDistroInfo[]>([]);
-  const wslDiagnostic = ref<string | null>(null);
-  const wslDistrosLoaded = ref(false);
 
   async function load(): Promise<void> {
     loadError.value = null;
@@ -79,9 +70,6 @@ export const useSettingsStore = defineStore("settings", () => {
       if (!settings.value.piPath) {
         settings.value.piPath = "direct";
       }
-      if (!settings.value.wsl) {
-        settings.value.wsl = { ...DEFAULT_WSL_SETTINGS };
-      }
       isLoaded.value = true;
     } catch (error) {
       loadError.value = mapDesktopApiError(error, "应用接口不可用，无法读取设置");
@@ -92,20 +80,6 @@ export const useSettingsStore = defineStore("settings", () => {
     const result = await api().setSettings(partial);
     if (!result.success) throw new Error("保存应用设置失败");
     settings.value = { ...settings.value, ...partial };
-  }
-
-  /** Probe WSL distros via the main process. Stores the list and any diagnostic;
-   * never throws so callers can use it on mount. */
-  async function loadWslDistros(): Promise<void> {
-    wslDistros.value = [];
-    wslDiagnostic.value = null;
-    wslDistrosLoaded.value = true;
-  }
-
-  /** Persist global WSL defaults. Only seeds new-project dialog defaults; the
-   * persisted per-project environment remains authoritative (wsl_plan §6.1). */
-  async function saveWslSettings(wsl: WslSettings): Promise<void> {
-    await save({ wsl });
   }
 
   async function detectPi(): Promise<{ found: boolean; path: string; note?: string }> {
@@ -125,23 +99,7 @@ export const useSettingsStore = defineStore("settings", () => {
     detectPi,
     theme: computed(() => settings.value.theme),
     recentProjects: computed(() => settings.value.recentProjects),
-    wslSettings: computed<WslSettings>(() => settings.value.wsl ?? DEFAULT_WSL_SETTINGS),
-    // 1.4.0: plan-mode settings; undefined means "inherit the session model".
-    planModel: computed<GuiSettings["planModel"]>(() => settings.value.planModel),
-    planThinkingLevel: computed<GuiSettings["planThinkingLevel"]>(() => settings.value.planThinkingLevel),
-    enableProductAnalytics: computed<boolean>(() => settings.value.enableProductAnalytics ?? false),
-    // 1.4.1: auto-background threshold for foreground agent tasks;
-    // 0 = off (default), absent = consumer default (0).
-    autoBackgroundMs: computed<number>(() => settings.value.autoBackgroundMs ?? 0),
-    agentTaskMaxConcurrent: computed<number>(
-      () => settings.value.agentTaskMaxConcurrent ?? 2,
-    ),
     // ACP: only seeds brand-new empty sessions; absent / undefined = false.
     defaultAcp: computed<boolean>(() => settings.value.defaultAcp === true),
-    wslDistros,
-    wslDiagnostic,
-    wslDistrosLoaded,
-    loadWslDistros,
-    saveWslSettings,
   };
 });

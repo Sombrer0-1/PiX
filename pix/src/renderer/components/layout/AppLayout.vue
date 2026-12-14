@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 
-defineProps<{ teamMode?: boolean }>();
 const width = ref(window.innerWidth);
 const leftOpen = ref(width.value > 760);
 const rightOpen = ref(width.value > 1100);
@@ -71,7 +70,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="app-layout" :class="{ 'app-layout--team': teamMode }">
+  <div class="app-layout">
     <aside
       ref="leftPanel"
       class="layout-left"

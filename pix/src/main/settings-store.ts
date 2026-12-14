@@ -16,12 +16,6 @@ import type {
 
 const SCHEMA_VERSION = 4;
 const STORE_FILE = "pix-settings.json";
-const DEFAULT_WSL_SETTINGS: NonNullable<GuiSettings["wsl"]> = {
-  enabled: false,
-  distro: "",
-  defaultCwd: "/home",
-};
-
 const defaultSettings: GuiSettings = {
   theme: "light",
   recentProjects: [],
@@ -29,7 +23,6 @@ const defaultSettings: GuiSettings = {
   defaultModel: undefined,
   defaultThinkingLevel: "xhigh",
   takeHerEyes: { enabled: false },
-  wsl: DEFAULT_WSL_SETTINGS,
   // schemaVersion is intentionally NOT in defaults so a missing/old store file
   // is detectable and migrated; migrate() writes it once.
 };
@@ -71,11 +64,7 @@ function migrateProjectInfo(entry: unknown): ProjectInfo | null {
 
   let environment: ProjectEnvironment;
   const env = r.environment as { kind?: unknown; distro?: unknown } | undefined;
-  if (env && env.kind === "wsl" && typeof env.distro === "string" && env.distro) {
-    environment = { kind: "wsl", distro: env.distro };
-  } else {
-    environment = { kind: "windows" };
-  }
+  environment = { kind: "windows" };
 
   // For Windows, path === physicalPath (no separate logical namespace).
   const path = environment.kind === "windows" ? physicalPath : r.path;
@@ -147,7 +136,7 @@ export class SettingsStore {
    * 0/1 -> 2 (legacy):
    *   1. Old entries without physicalPath/environment become Windows projects
    *      (physicalPath = path, environment = windows, path = physicalPath).
-   *   2. Missing wsl defaults are written.
+   *   2. Legacy keys ignored.
    * 2 -> 3 (1.4.0):
    *   3. enableProductAnalytics defaults to false; planModel/planThinkingLevel
    *      stay absent (undefined = inherit).
@@ -168,10 +157,6 @@ export class SettingsStore {
         if (info) migrated.push(info);
       }
       this.store.set("recentProjects", migrated);
-
-      if (!this.store.get("wsl")) {
-        this.store.set("wsl", DEFAULT_WSL_SETTINGS);
-      }
     }
 
     if (version === undefined || version < 3) {
@@ -191,9 +176,7 @@ export class SettingsStore {
 
   getAll(): GuiSettings {
     this.pruneMissingRecentProjects();
-    const all = { ...defaultSettings, ...this.store.store } as GuiSettings & { wsl?: unknown; computerUse?: unknown };
-    delete all.wsl;
-    delete all.computerUse;
+    const all = { ...defaultSettings, ...this.store.store } as GuiSettings;
     return all;
   }
 
@@ -243,13 +226,6 @@ export class SettingsStore {
         this.store.set("takeHerEyes", settings.takeHerEyes);
       }
     }
-    if (Object.hasOwn(settings, "wsl")) {
-      if (settings.wsl === undefined) {
-        this.store.delete("wsl");
-      } else {
-        this.store.set("wsl", settings.wsl);
-      }
-    }
     if (Object.hasOwn(settings, "planModel")) {
       if (settings.planModel === undefined) {
         this.store.delete("planModel");
@@ -271,20 +247,6 @@ export class SettingsStore {
         this.store.set("enableProductAnalytics", settings.enableProductAnalytics);
       }
     }
-    if (Object.hasOwn(settings, "autoBackgroundMs")) {
-      if (settings.autoBackgroundMs === undefined) {
-        this.store.delete("autoBackgroundMs");
-      } else {
-        this.store.set("autoBackgroundMs", settings.autoBackgroundMs);
-      }
-    }
-    if (Object.hasOwn(settings, "agentTaskMaxConcurrent")) {
-      if (settings.agentTaskMaxConcurrent === undefined) {
-        this.store.delete("agentTaskMaxConcurrent");
-      } else {
-        this.store.set("agentTaskMaxConcurrent", settings.agentTaskMaxConcurrent);
-      }
-    }
     if (Object.hasOwn(settings, "defaultAcp")) {
       if (settings.defaultAcp === undefined) {
         this.store.delete("defaultAcp");
@@ -292,18 +254,10 @@ export class SettingsStore {
         this.store.set("defaultAcp", settings.defaultAcp);
       }
     }
-    if (Object.hasOwn(settings, "computerUse")) {
-      if (settings.computerUse === undefined) {
-        this.store.delete("computerUse");
-      } else {
-        this.store.set("computerUse", settings.computerUse);
-      }
-    }
   }
 
   addRecentProject(path: string, name: string): void {
-    // String callers are Windows projects: physicalPath === path. WSL projects
-    // are recorded with their full ProjectLocation by the session bridge (S7).
+    // String callers are local projects: physicalPath === path.
     const physicalPath = path;
     const projects = this.store.get("recentProjects") || [];
     const existing = projects.findIndex((p: ProjectInfo) => p.physicalPath === physicalPath);

@@ -14,7 +14,6 @@ import type { McpServerInfo } from "../../../shared/types";
 const rpc = useWorkspaceRpc();
 const projectStore = useProjectStore();
 const todoStore = useTodoStore();
-const teamStore = { pendingProtocolCount: 0, teamMode: false };
 
 
 // Compaction state

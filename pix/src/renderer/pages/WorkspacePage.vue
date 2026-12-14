@@ -1,14 +1,8 @@
 <script setup lang="ts">
 /**
- * Workspace Page
- *
- * Three-panel layout:
- * - Left: session navigation
- * - Center: session content + composer
- * - Right: inspector (status, tokens, errors)
+ * Workspace Page — single-agent three-panel layout.
  */
 import { computed, onMounted, onUnmounted, ref } from "vue";
-import { watch } from "vue";
 import { useRouter } from "vue-router";
 import { useSessionStore } from "../stores/session-store";
 import { useRpc } from "../composables/useRpc";
@@ -21,43 +15,24 @@ import CenterPanel from "../components/layout/CenterPanel.vue";
 import RightPanel from "../components/layout/RightPanel.vue";
 import { toPlain } from "../utils/plain";
 import type { AgentMessage, RequestUserInputDismissal, RequestUserInputRequest } from "@/types/rpc";
-import type { ProjectLocation } from "@/types/session";
 
 const router = useRouter();
-const singleSessionStore = useSessionStore();
-const teamLeaderSessionStore = { clearSession() {}, loadMessages(_: any) {} } as any;
+const sessionStore = useSessionStore();
 const projectStore = useProjectStore();
 const authStore = useAuthStore();
-const teamStore = {
-  teamMode: false,
-  lastError: null as string | null,
-  async refresh() {},
-  async toggleTeamMode() { return false; },
-};
-const singleRpc = useRpc();
-const teamLeaderRpc = null as any;
+const rpc = useRpc();
+
 let unsubscribeEvent: (() => void) | null = null;
 let unsubscribeUserInput: (() => void) | null = null;
 let unsubscribeUserInputDismissed: (() => void) | null = null;
-let unsubscribeTeamLeaderEvent: (() => void) | null = null;
-let unsubscribeTeamLeaderUserInput: (() => void) | null = null;
-let unsubscribeTeamLeaderUserInputDismissed: (() => void) | null = null;
-let unsubscribeTeamEvent: (() => void) | null = null;
-/** Invalidated on mode switch, subscription cleanup and unmount; stale
- *  snapshot resolutions must never open the clarification UI. */
 let userInputSubscriptionToken = 0;
-/** Incremented by every request/dismissal callback; guards async snapshots. */
 let userInputEventRevision = 0;
+
 const pendingUserInput = ref<RequestUserInputRequest | null>(null);
-const pendingUserInputMode = ref<"single" | "team">("single");
 const userInputAnswers = ref<Record<string, string>>({});
 const currentQuestionIndex = ref(0);
 const currentAnswer = ref("");
 const subscriptionsReady = ref(false);
-
-/** Concrete backend startup error (distro/path diagnostics from the main
- *  process), surfaced on the workspace so WSL setup failures stay actionable
- *  instead of being folded into a generic startup failure. */
 const startupError = ref<string | null>(null);
 
 const currentQuestion = computed(() => {
@@ -79,9 +54,8 @@ const answeredSummary = computed(() => {
   }));
 });
 
-function openUserInputRequest(request: RequestUserInputRequest, mode: "single" | "team"): void {
+function openUserInputRequest(request: RequestUserInputRequest): void {
   pendingUserInput.value = request;
-  pendingUserInputMode.value = mode;
   currentQuestionIndex.value = 0;
   const next: Record<string, string> = {};
   for (const question of request.questions) {
@@ -94,7 +68,6 @@ function openUserInputRequest(request: RequestUserInputRequest, mode: "single" |
 async function respondUserInput(cancelled = false): Promise<void> {
   const request = pendingUserInput.value;
   if (!request) return;
-  const sourceRpc = pendingUserInputMode.value === "team" ? teamLeaderRpc : singleRpc;
   const response = {
     id: request.id,
     answers: { ...userInputAnswers.value },
@@ -105,7 +78,7 @@ async function respondUserInput(cancelled = false): Promise<void> {
   currentQuestionIndex.value = 0;
   currentAnswer.value = "";
   try {
-    await sourceRpc.sendCommand({ type: "respond_user_input", response });
+    await rpc.sendCommand({ type: "respond_user_input", response });
   } catch (err) {
     console.error("[WorkspacePage] Failed to respond to user input:", err);
   }
@@ -146,48 +119,17 @@ function cancelClarification(): void {
   void respondUserInput(true);
 }
 
-async function syncWorkspaceState(
-  options: { loadMessagesIfEmpty?: boolean } = {},
-  mode = teamStore.teamMode,
-): Promise<void> {
-  // Capture the mode at the start so an in-flight refresh from the old mode
-  // cannot switch transports halfway through a mode transition.
-  const targetRpc = mode ? teamLeaderRpc : singleRpc;
-  const targetStore = mode ? teamLeaderSessionStore : singleSessionStore;
-  // Independent read RPCs, run in parallel. listSessions writes the store
-  // (and recent-project sessionCount), so it stays behind the mode guard:
-  // SDD 3.11 keeps guards at the aggregation point. The model table is not
-  // refreshed here: the connection path (refreshSessionData) already covers
-  // the first frame, and ModelSelector refreshes on open.
-  await Promise.all([
-    targetRpc.refreshState(),
-    targetRpc.refreshSessionStats(),
-  ]);
-  if (teamStore.teamMode !== mode) return;
-  if (mode) {
-    await projectStore.listTeamLeaderSessions();
-  } else {
-    await projectStore.listSessions();
-  }
-  if (teamStore.teamMode !== mode) return;
-
-  if (!mode) {
-    projectStore.syncCurrentSession(
-      targetRpc.sessionState.value?.sessionFile,
-      targetRpc.sessionState.value?.sessionId
-    );
-  } else {
-    projectStore.syncCurrentTeamSession(
-      targetRpc.sessionState.value?.sessionFile,
-      targetRpc.sessionState.value?.sessionId,
-    );
-  }
-
-  if (options.loadMessagesIfEmpty && targetStore.displayBlocks.length === 0) {
-    const messages = await targetRpc.getMessages();
-    if (teamStore.teamMode !== mode) return;
+async function syncWorkspaceState(options: { loadMessagesIfEmpty?: boolean } = {}): Promise<void> {
+  await Promise.all([rpc.refreshState(), rpc.refreshSessionStats()]);
+  await projectStore.listSessions();
+  projectStore.syncCurrentSession(
+    rpc.sessionState.value?.sessionFile,
+    rpc.sessionState.value?.sessionId,
+  );
+  if (options.loadMessagesIfEmpty && sessionStore.displayBlocks.length === 0) {
+    const messages = await rpc.getMessages();
     if (Array.isArray(messages) && messages.length > 0) {
-      targetStore.loadMessages(messages as AgentMessage[]);
+      sessionStore.loadMessages(messages as AgentMessage[]);
     }
   }
 }
@@ -200,183 +142,69 @@ function clearSessionSubscriptions(): void {
   unsubscribeUserInput = null;
   unsubscribeUserInputDismissed?.();
   unsubscribeUserInputDismissed = null;
-  unsubscribeTeamLeaderEvent?.();
-  unsubscribeTeamLeaderEvent = null;
-  unsubscribeTeamLeaderUserInput?.();
-  unsubscribeTeamLeaderUserInput = null;
-  unsubscribeTeamLeaderUserInputDismissed?.();
-  unsubscribeTeamLeaderUserInputDismissed = null;
-  unsubscribeTeamEvent?.();
-  unsubscribeTeamEvent = null;
 }
 
-function subscribeToModeEvents(): void {
+function subscribeToEvents(): void {
   clearSessionSubscriptions();
   const token = ++userInputSubscriptionToken;
-  const mode = teamStore.teamMode ? "team" : "single";
 
-  // Any request/dismissal callback increments the local revision FIRST so an
-  // async snapshot result cannot overwrite a push that arrived meanwhile.
-  const onUserInputRequest = (request: RequestUserInputRequest, requestMode: "single" | "team"): void => {
+  const onUserInputRequest = (request: RequestUserInputRequest): void => {
     userInputEventRevision++;
-    if (pendingUserInput.value && pendingUserInput.value.id === request.id) {
-      // Duplicate event with the same id: keep the filled answers.
-      return;
-    }
-    if (pendingUserInput.value) {
-      // Defensive replacement for a different id; main's correctness must not
-      // depend on it (the bridge FIFO owns ordering).
-      discardUserInput();
-    }
-    openUserInputRequest(request, requestMode);
+    if (pendingUserInput.value && pendingUserInput.value.id === request.id) return;
+    if (pendingUserInput.value) discardUserInput();
+    openUserInputRequest(request);
   };
 
-  const onUserInputDismissed = (event: RequestUserInputDismissal, dismissedMode: "single" | "team"): void => {
+  const onUserInputDismissed = (event: RequestUserInputDismissal): void => {
     userInputEventRevision++;
-    if (
-      pendingUserInput.value &&
-      pendingUserInput.value.id === event.id &&
-      pendingUserInputMode.value === dismissedMode
-    ) {
-      // Main-initiated dismissal: local discard only, never a cancelled response.
+    if (pendingUserInput.value && pendingUserInput.value.id === event.id) {
       discardUserInput();
     }
   };
 
-  if (teamStore.teamMode) {
-    unsubscribeTeamLeaderEvent = window.pixApi.onTeamLeaderEvent((event) => {
-      teamLeaderSessionStore.addEvent(event);
-      const shouldRefresh =
-        event.type === "agent_start" ||
-        event.type === "agent_end" ||
-        event.type === "session_info_changed" ||
-        (event.type === "message_end" && event.message.role === "user");
-      if (shouldRefresh) void syncWorkspaceState();
-    });
-    unsubscribeTeamLeaderUserInput = window.pixApi.onTeamLeaderUserInputRequest((request) => {
-      onUserInputRequest(request, "team");
-    });
-    unsubscribeTeamLeaderUserInputDismissed = window.pixApi.onTeamLeaderUserInputDismissed((event) => {
-      onUserInputDismissed(event, "team");
-    });
-    unsubscribeTeamEvent = teamStore.subscribeToEvents();
-  } else {
-    unsubscribeEvent = window.pixApi.onPiEvent((event) => {
-      singleSessionStore.addEvent(event);
-      const shouldRefreshSessions =
-        event.type === "agent_start" ||
-        event.type === "agent_end" ||
-        event.type === "session_info_changed" ||
-        (event.type === "message_end" && event.message.role === "user");
-      if (shouldRefreshSessions) void syncWorkspaceState();
-    });
-    unsubscribeUserInput = window.pixApi.onUserInputRequest((request) => {
-      onUserInputRequest(request, "single");
-    });
-    unsubscribeUserInputDismissed = window.pixApi.onUserInputDismissed((event) => {
-      onUserInputDismissed(event, "single");
-    });
-  }
+  unsubscribeEvent = window.pixApi.onPiEvent((event) => {
+    sessionStore.addEvent(event);
+    const shouldRefreshSessions =
+      event.type === "agent_start" ||
+      event.type === "agent_end" ||
+      event.type === "session_info_changed" ||
+      (event.type === "message_end" && event.message.role === "user");
+    if (shouldRefreshSessions) void syncWorkspaceState();
+  });
+  unsubscribeUserInput = window.pixApi.onUserInputRequest((request) => {
+    onUserInputRequest(request);
+  });
+  unsubscribeUserInputDismissed = window.pixApi.onUserInputDismissed((event) => {
+    onUserInputDismissed(event);
+  });
 
-  // Remount catch-up: install this mode's request + dismissal listeners FIRST
-  // (done above), then record the local revision and query the active snapshot.
-  // The async result applies ONLY if subscription token, mode and revision are
-  // all unchanged, so a push arriving before/after the snapshot is never
-  // overwritten by a stale snapshot result. Snapshot query failure logs a
-  // bounded diagnostic only, without affecting session event subscriptions.
   const snapshotRevision = userInputEventRevision;
-  const snapshotPromise = mode === "team"
-    ? window.pixApi.getTeamLeaderPendingUserInputRequest()
-    : window.pixApi.getPendingUserInputRequest();
-  snapshotPromise
+  window.pixApi
+    .getPendingUserInputRequest()
     .then((request) => {
       if (userInputSubscriptionToken !== token) return;
-      if ((teamStore.teamMode ? "team" : "single") !== mode) return;
       if (userInputEventRevision !== snapshotRevision) return;
-      if (request) onUserInputRequest(request, mode);
+      if (request) onUserInputRequest(request);
     })
     .catch((err: unknown) => {
       console.error("[WorkspacePage] Failed to query pending user input request:", err);
     });
 }
 
-async function attachTeamRuntimeIfNeeded(_location: ProjectLocation): Promise<boolean> {
-  // Team mode removed in lite build.
-  return false;
-}
-
-/** Re-attempt a failed team runtime startup from the error banner. */
-async function retryStartup(): Promise<void> {
-  const location = projectStore.currentProject;
-  if (!location) {
-    startupError.value = null;
-    return;
-  }
-  const started = await attachTeamRuntimeIfNeeded(location);
-  if (!started) {
-    startupError.value = teamStore.lastError || startupError.value;
-  }
-}
-
-watch(() => teamStore.teamMode, async () => {
-  if (!subscriptionsReady.value) return;
-  // A fresh mode switch supersedes any stale startup error from the previous
-  // one; failures of the new switch surface via their own alerts/banner.
-  startupError.value = null;
-  discardUserInput();
-  singleSessionStore.clearSession();
-  teamLeaderSessionStore.clearSession();
-  subscribeToModeEvents();
-  await syncWorkspaceState({ loadMessagesIfEmpty: true });
-  if (teamStore.teamMode) {
-    // 圆桌状态只能从这里 pull（事件可能在订阅前丢失）：一场 roundtable 的
-    // state/timeline/metrics/attention 由 refresh() 一次读回。
-    await teamStore.refresh();
-  }
-});
-
 onMounted(async () => {
-  // Strip reactivity so the location can cross the IPC boundary.
-  const location = toPlain(projectStore.currentProject);
-  if (!singleRpc.isConnected.value) {
-    // Three independent probes, run in parallel; the failure fallback is
-    // evaluated only after aggregation.
-    const [attached, teamLeaderRunning, hasTeamSnapshot] = await Promise.all([
-      singleRpc.attachToRunningSession(),
-      location ? window.pixApi.isTeamLeaderRunning() : Promise.resolve(false),
-      location ? window.pixApi.hasTeamSnapshot(location) : Promise.resolve(false),
-    ]);
-    if (!attached && !teamLeaderRunning && !hasTeamSnapshot) {
+  void toPlain(projectStore.currentProject);
+  if (!rpc.isConnected.value) {
+    const attached = await rpc.attachToRunningSession();
+    if (!attached) {
       await router.push("/");
       return;
     }
   }
 
-  // Fetch provider auth status so the model selector shows correct badges.
-  // No data dependency on the team attach below, so run in parallel; the
-  // failure stays non-fatal.
-  const authRefreshed = authStore.refreshStatus().catch(() => {
-    // non-fatal
-  });
-  if (location && !teamStore.teamMode) {
-    const teamStarted = await attachTeamRuntimeIfNeeded(location);
-    if (teamStarted) {
-      // Team runtime startup owns the leader session and TeamManager. The
-      // subscriptions below are installed only after the mode is selected.
-      teamLeaderSessionStore.clearSession();
-    }
-  }
-  await authRefreshed;
-
+  await authStore.refreshStatus().catch(() => {});
   await syncWorkspaceState({ loadMessagesIfEmpty: true });
-  // Background live-session badges (Stage B D7): mode-independent push channel;
-  // subscribe once per workspace mount.
   subscribeLiveSessions();
-  subscribeToModeEvents();
-  if (teamStore.teamMode) {
-    // 恢复/挂载路径：圆桌 state+timeline+metrics+attention 走一次 refresh。
-    await teamStore.refresh();
-  }
+  subscribeToEvents();
   subscriptionsReady.value = true;
 });
 
@@ -395,10 +223,9 @@ onUnmounted(() => {
         <v-icon icon="mdi-alert-circle-outline" size="16" />
       </span>
       <span class="startup-error-text">启动失败：{{ startupError }}</span>
-      <button class="startup-error-btn" type="button" @click="retryStartup">重试</button>
       <button class="startup-error-btn" type="button" @click="startupError = null">关闭</button>
     </div>
-    <AppLayout :team-mode="teamStore.teamMode">
+    <AppLayout>
     <template #left>
       <LeftPanel />
     </template>

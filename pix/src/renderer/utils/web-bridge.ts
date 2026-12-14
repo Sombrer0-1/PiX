@@ -165,15 +165,6 @@ export function installWebPixApi(): PixApi {
 
     startPi: (location) => invokeResult("start-pi", location),
     stopPi: () => invokeResult("stop-pi"),
-    startTeamRuntime: async () => ({ success: false, error: "团队功能已移除此精简版" }),
-    stopTeamRuntime: async () => ({ success: true }),
-    hasTeamSnapshot: async () => false,
-    hasLegacyTeamSnapshot: async () => false,
-    ackLegacyTeamSnapshot: async () => ({ success: true }),
-    getWorkspaceMode: async () => "solo" as const,
-    setWorkspaceMode: async () => {},
-
-    listWslDistros: () => invokeResult("list-wsl-distros"),
     resolveProjectLocation: (input) => invokeResult("resolve-project-location", input),
     getExecutionEnvironment: () => invokeResult("get-execution-environment"),
 
@@ -190,7 +181,6 @@ export function installWebPixApi(): PixApi {
     detectPi: () => invokeResult("detect-pi"),
     getPiStderr: () => invokeResult("get-pi-stderr"),
     isPiRunning: () => invokeResult("is-pi-running"),
-    isTeamLeaderRunning: async () => false,
 
     onPiEvent: (cb) => bus.on("pi-event", cb as Listener),
     onPiResponse: (cb) => bus.on("pi-response", cb as Listener),
@@ -200,19 +190,11 @@ export function installWebPixApi(): PixApi {
     onUserInputRequest: (cb) => bus.on("user-input-request", cb as Listener),
     onUserInputDismissed: (cb) => bus.on("user-input-dismissed", cb as Listener),
     getPendingUserInputRequest: () => invokeResult("get-pending-user-input-request"),
-    getTeamLeaderPendingUserInputRequest: async () => null,
 
     onSessionsState: (cb) => bus.on("pi-sessions-state", cb as Listener),
     getSessionsState: () => invokeResult("get-sessions-state"),
-    onTeamLeaderEvent: () => () => {},
-    onTeamLeaderExit: () => () => {},
-    onTeamLeaderError: () => () => {},
-    onTeamLeaderReady: () => () => {},
-    onTeamLeaderUserInputRequest: () => () => {},
-    onTeamLeaderUserInputDismissed: () => () => {},
 
     listSessions: (location) => invokeResult("list-sessions", location),
-    listTeamLeaderSessions: async () => [],
 
     windowMinimize: async () => {},
     windowMaximize: async () => {},
@@ -234,40 +216,13 @@ export function installWebPixApi(): PixApi {
     downloadUpdate: async () => ({ success: false, error: "网页版不支持自动更新" }),
     installUpdate: () => {},
 
-    sendTeamCommand: async () => ({ success: false, error: "团队功能已移除此精简版", code: "feature_removed" }),
-    sendTeamLeaderCommand: async () => ({ success: false, error: "团队功能已移除此精简版" }),
-    sendTeamLeaderCommandAsync: async () => ({ success: false, error: "团队功能已移除此精简版" }),
-    onTeamEvent: () => () => {},
-
     sendPlanCommand: (command) => invokeResult("plan-command", command),
     onPlanEvent: (cb) => bus.on("plan-event", cb as Listener),
 
     sendTodoCommand: (command) => invokeResult("todo-command", command),
     onTodoEvent: (cb) => bus.on("todo-event", cb as Listener),
-
-    sendWorkflowCommand: async () => ({ success: false, error: "Workflow 已移除此精简版" }),
-    onWorkflowEvent: () => () => {},
-
-    sendAgentTaskCommand: async () => ({ success: false, error: "Agent Task 已移除此精简版" }),
-    onAgentTaskEvent: () => () => {},
-    onAgentTaskInputRequest: () => () => {},
-    getPendingAgentTaskInputRequests: async () => [],
-
-    getTeamLeaderBackgroundTasks: async () => [],
-    stopTeamLeaderBackgroundTask: async () => ({ found: false }),
-    teamLeaderMcpGetServers: async () => [],
-    teamLeaderMcpGetConfig: async () => ({ configPaths: [], errors: [] }),
-    teamLeaderMcpListResources: async () => [],
-    teamLeaderMcpReadResource: async () => ({ server: "", contents: [] }),
-
     btwAsk: (question) => invokeResult("btw-ask", question),
     btwCancel: () => { void invoke("btw-cancel"); },
-
-    gitGetStatus: (location) => invokeResult("git-get-status", location),
-    gitOpenFolder: (location) => invokeResult("git-open-folder", location),
-
-    sendComputerUseCommand: async () => ({ success: false, error: "电脑操控已移除此精简版" }),
-    onComputerUseEvent: () => () => {},
   } as PixApi & { uploadAttachment: (file: File) => Promise<string> };
 
   (window as any).pixApi = api;

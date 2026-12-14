@@ -58,12 +58,10 @@ const SETTING_KEYS = new Set([
   "defaultModel",
   "defaultThinkingLevel",
   "takeHerEyes",
-  "wsl",
   "planModel",
   "planThinkingLevel",
   "enableProductAnalytics",
   "defaultAcp",
-  "computerUse",
 ]);
 
 const AUTO_BACKGROUND_MS_VALUES = new Set<number>([0, 60_000, 120_000, 300_000]);

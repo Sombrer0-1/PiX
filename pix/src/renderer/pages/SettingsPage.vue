@@ -217,10 +217,6 @@ const blockImages = ref(false);
 const takeHerEyesEnabled = ref(false);
 const takeHerEyesModel = ref("");
 
-// computer-use（电脑操控）全局设置；缺省 = 全局关闭 + 全部默认值
-// （数值夹取由主进程的 resolveComputerUseSettings 读取时完成，这里保留用户原值）。
-const computerUse = ref({ enabled: false });
-
 // Plan-mode settings (1.4.0). Empty planModelKey/planThinkingLevel mean
 // "inherit the current session model" and persist as undefined.
 const planModelKey = ref("");
@@ -232,11 +228,6 @@ const shellCommandPrefix = ref("");
 const npmCommand = ref("");
 const httpIdleTimeoutMs = ref(0);
 
-// WSL global defaults. These only seed new-project dialog defaults; the
-// persisted per-project environment remains authoritative (wsl_plan §6.1).
-const wslEnabled = ref(false);
-const wslDistro = ref("");
-const wslDefaultCwd = ref("/home");
 
 const extensionPaths = ref("");
 const skillPaths = ref("");
@@ -306,7 +297,6 @@ const formSnapshot = computed(() =>
     blockImages.value,
     takeHerEyesEnabled.value,
     takeHerEyesModel.value,
-    computerUse.value,
     planModelKey.value,
     planThinkingLevel.value,
     enableProductAnalytics.value,
@@ -314,9 +304,6 @@ const formSnapshot = computed(() =>
     shellCommandPrefix.value,
     npmCommand.value,
     httpIdleTimeoutMs.value,
-    wslEnabled.value,
-    wslDistro.value,
-    wslDefaultCwd.value,
     extensionPaths.value,
     skillPaths.value,
     promptTemplatePaths.value,
@@ -478,21 +465,6 @@ const planThinkingLevelItems: Array<{ title: string; value: ThinkingLevel | "" }
   ...thinkingLevelItems,
 ];
 
-// 1.4.1: auto-background threshold choices; 0 = off (never auto-background).
-
-const wslDistroItems = computed(() =>
-  settingsStore.wslDistros.map((d) => ({
-    title: d.name,
-    value: d.name,
-    subtitle: `v${d.version} · ${d.state}`,
-  })),
-);
-
-const wslDefaultCwdValid = computed(() => {
-  const value = wslDefaultCwd.value.trim();
-  return value.startsWith("/") && !value.includes("\\");
-});
-
 function modelKey(model: { provider: string; id: string }): string {
   return `${model.provider}/${model.id}`;
 }
@@ -546,7 +518,6 @@ async function loadSettings(): Promise<void> {
     settingsStore.settings.takeHerEyes?.provider && settingsStore.settings.takeHerEyes?.modelId
       ? `${settingsStore.settings.takeHerEyes.provider}/${settingsStore.settings.takeHerEyes.modelId}`
       : "";
-  computerUse.value = settingsStore.settings.computerUse ?? { enabled: false };
   planModelKey.value =
     settingsStore.settings.planModel?.provider && settingsStore.settings.planModel?.modelId
       ? `${settingsStore.settings.planModel.provider}/${settingsStore.settings.planModel.modelId}`
@@ -554,13 +525,6 @@ async function loadSettings(): Promise<void> {
   planThinkingLevel.value = settingsStore.settings.planThinkingLevel ?? "";
   enableProductAnalytics.value = settingsStore.settings.enableProductAnalytics ?? false;
   defaultAcp.value = settingsStore.settings.defaultAcp === true;
-  wslEnabled.value = settingsStore.settings.wsl?.enabled ?? false;
-  wslDistro.value = settingsStore.settings.wsl?.distro ?? "";
-  wslDefaultCwd.value = settingsStore.settings.wsl?.defaultCwd || "/home";
-  // Probe distros for the WSL section. Failures land in wslDiagnostic and only
-  // disable the WSL controls, never the rest of the settings page. The store
-  // tracks wslDistrosLoaded internally; the page only reads the results.
-  void settingsStore.loadWslDistros();
 
   await loadPiSettings();
   baseline.value = formSnapshot.value;
@@ -669,11 +633,6 @@ async function saveSettings(): Promise<void> {
     saveError.value = "Agent 配置尚未保存，请恢复会话连接后重试。";
     return;
   }
-  if (false && wslEnabled.value && !wslDefaultCwdValid.value) {
-    saveError.value = "请输入以 / 开头且不含反斜杠的 Linux 路径。";
-    selectSection("environment");
-    return;
-  }
   if (
     !Number.isInteger(autocompleteMaxVisible.value) ||
     autocompleteMaxVisible.value < 3 ||
@@ -681,12 +640,6 @@ async function saveSettings(): Promise<void> {
   ) {
     saveError.value = "自动补全显示数须为 3–20 的整数。";
     selectSection("advanced");
-    return;
-  }
-  const driverPath = computerUse.value.driverPath;
-  if (false && typeof driverPath === "string" && driverPath !== "" && !isAbsoluteComputerUseDriverPath(driverPath)) {
-    saveError.value = "自定义驱动路径须为绝对路径（例如 C:\\tools\\cua-driver.exe 或 /usr/local/bin/cua-driver）。";
-    selectSection("general");
     return;
   }
   saving.value = true;
@@ -728,11 +681,6 @@ async function saveSettings(): Promise<void> {
         provider: selectedEyeModel?.provider,
         modelId: selectedEyeModel?.modelId,
       },
-      // computer-use 设置：与 takeHerEyes 同模式，
-      // 全量提交当前表单值（可选字段缺省即用主进程默认）。
-      // toPlain：computerUse.value 是深层 reactive Proxy，直接放进 IPC 负载会
-      // 让结构化克隆抛 DataCloneError，导致设置页所有保存失败。
-      computerUse: toPlain(computerUse.value),
       // 1.4.0 plan-mode settings; empty selection persists as undefined
       // ("inherit the session model").
       planModel: selectedPlanModel,
@@ -740,11 +688,6 @@ async function saveSettings(): Promise<void> {
       enableProductAnalytics: enableProductAnalytics.value,
       // 1.4.1: auto-background threshold; 0 = off.
       defaultAcp: defaultAcp.value === true ? true : undefined,
-      wsl: {
-        enabled: wslEnabled.value,
-        distro: wslDistro.value,
-        defaultCwd: wslDefaultCwd.value.trim() || "/home",
-      },
     });
     if (rpc.isConnected.value && piReady.value) {
       await rpc.setPiSettings(setters.map(([key, value]) => ({ key, value })));
@@ -1135,7 +1078,6 @@ async function downloadAndInstall(): Promise<void> {
                 <SettingsRow
                   title="Shell 路径"
                   control-id="setting-shellPath"
-                  description="Shell 可执行文件路径；WSL 在下方配置。"
                   wide
                 >
                   <v-text-field
@@ -1191,18 +1133,6 @@ async function downloadAndInstall(): Promise<void> {
                     min="0"
                   />
                 </SettingsRow>
-              </SettingsGroup>
-              <v-alert
-                v-if="settingsStore.wslDiagnostic"
-                type="warning"
-                variant="tonal"
-                density="compact"
-                class="mb-4"
-                title="WSL 不可用"
-                >{{ settingsStore.wslDiagnostic
-                }}<button class="inline-retry" @click="settingsStore.loadWslDistros()">重新探测</button></v-alert
-              ><SettingsGroup title="WSL2">
-                <!-- WSL settings removed in lite build -->
               </SettingsGroup>
             </section>
             <section v-show="activeSection === 'resources'" class="section-panel" aria-label="resources">

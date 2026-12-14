@@ -45,7 +45,6 @@ import type { PlanController, PlanTaskLinkHydration } from "@earendil-works/pix-
 import type { TodoController } from "@earendil-works/pix-runtime/todo/todo-controller.js";
 import type { ProductEventCollector } from "./product-event-collector.js";
 import type { ExtensionFactory } from "@earendil-works/pi-coding-agent";
-type TeamManager = { hasActiveTeam(): boolean; pause(): Promise<void> };
 import {
 	createProjectExecutionContext,
 	disposeProjectExecutionContext,
@@ -117,7 +116,6 @@ export type SessionBridgeRole = "single" | "team-leader";
 
 export interface SessionBridgeOptions {
 	role?: SessionBridgeRole;
-	teamManager?: TeamManager;
 	/** App-level anonymous product-event collector (1.4.0); injected by index.ts. */
 	productEventCollector?: ProductEventCollector;
 	/** Lite build: agent-task / workflow services removed. */
@@ -553,7 +551,6 @@ export class SessionBridge {
 	/** Sole-owned execution context (backend lifecycle). Borrowed refs must not dispose. */
 	private _executionContext: ProjectExecutionContext | null = null;
 	private _guiSettings: GuiSettings | undefined;
-	private _teamManager: TeamManager | null = null;
 	private _unsubscribe: (() => void) | null = null;
 	private _auxiliaryUsage = createEmptyAuxiliaryUsage();
 	private _eyeUsage = createEmptyAuxiliaryUsage();
@@ -614,7 +611,6 @@ export class SessionBridge {
 
 	constructor(options: SessionBridgeOptions = {}) {
 		this._role = options.role ?? "single";
-		this._teamManager = this._role === "team-leader" ? options.teamManager ?? null : null;
 		this._productEventCollector = options.productEventCollector;
 		this._agentTaskService = options.agentTaskService;
 		this._workflowCacheDir = options.workflowCacheDir;
@@ -762,7 +758,6 @@ export class SessionBridge {
 
 	/**
 	 * Borrowed execution context; callers must not dispose it. Null if no session
-	 * is started. TeamManager reuses the leader backend object identity from here
 	 * (wsl_plan.md §4.8).
 	 */
 	getExecutionContext(): ProjectExecutionContext | null {
@@ -856,7 +851,6 @@ export class SessionBridge {
 		if (this._role === "team-leader") {
 			// A user abort in team mode maps to pausing the roundtable: the host
 			// session is not a discussion participant and never drives the seats.
-			await this._teamManager?.pause();
 			// Team abort is a runtime boundary: queued Leader steering/follow-up
 			// messages belong to the invalidated epoch and must not run on resume.
 			session.clearQueue();
@@ -1263,7 +1257,6 @@ export class SessionBridge {
 		workersStale?: boolean;
 		error?: string;
 	} {
-		const teamActive = this._role === "team-leader" && (this._teamManager?.hasActiveTeam() ?? false);
 		try {
 			this.withModelsLock(() => {
 				const modelsPath = join(getAgentDir(), "models.json");
@@ -1375,7 +1368,7 @@ export class SessionBridge {
 			} else {
 				sessionActive = false;
 			}
-			return { success: true, schemaError, sessionActive, workersStale: teamActive };
+			return { success: true, schemaError, sessionActive, workersStale: false };
 		} catch (err) {
 			return {
 				success: false,
