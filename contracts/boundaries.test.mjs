@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { readFileSync, readdirSync } from "node:fs";
+import { createRequire } from "node:module";
 import { dirname, relative, resolve, sep } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import ts from "typescript";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
+const ts = createRequire(resolve(root, "frontend/package.json"))("typescript");
 const load = (path) => JSON.parse(readFileSync(resolve(root, path), "utf8"));
 const spec = load("contracts/openapi.json");
 const schemas = spec.components.schemas;
@@ -50,7 +52,24 @@ test("the UI and its tests install without any repository or SDK dependency", ()
   }
 });
 
-test("service operations use the agent port, and the agent cannot import the server", () => {
+test("the Rust service and engine meet through agent-api in one executable", () => {
+  const metadata = JSON.parse(execFileSync("cargo", [
+    "metadata", "--format-version", "1", "--no-deps", "--locked", "--manifest-path", "backend/Cargo.toml",
+  ], { cwd: root, encoding: "utf8" }));
+  const edges = Object.fromEntries(metadata.packages.map((pkg) => [
+    pkg.name, pkg.dependencies.filter((dep) => dep.path && dep.kind !== "dev").map((dep) => dep.name).sort(),
+  ]));
+  assert.deepEqual(edges["agent-api"], []);
+  assert.deepEqual(edges.service, ["agent-api", "storage"]);
+  assert.deepEqual(edges.storage, ["agent-api"]);
+  assert.deepEqual(edges["agent-core"], ["agent-api", "providers", "tools"]);
+  for (const lib of ["providers", "tools"]) assert.deepEqual(edges[lib], ["agent-api"]);
+  assert.deepEqual(edges["pix-backend"], ["agent-api", "agent-core", "service", "storage"]);
+  const binaries = metadata.packages.flatMap((pkg) => pkg.targets.filter((target) => target.kind.includes("bin")));
+  assert.deepEqual(binaries.map((target) => target.name), ["pix-backend"]);
+});
+
+if (process.env.PIX_CHECK_LEGACY === "1") test("legacy service operations use the agent port, and the agent cannot import the server", () => {
   const shared = /^backend\/src\/shared\/(protocol|fault|web-api)\.js$/;
   const service = sourceImports("backend/src/service");
   assert.ok(service.some(({ dependency }) => dependency === "backend/src/agent/port.js"));

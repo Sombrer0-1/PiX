@@ -5,9 +5,9 @@
 ## 如何修改协议
 
 1. 修改对应 JSON。命令的 `type` 是唯一判别字段，`x-result` 指向成功响应的 `data` 类型。`x-pix` 中记录版本、限额、终态和密钥掩码。
-2. 在根目录执行 `npm run sync:contracts`。它只写入 `frontend/src/shared/protocol.ts` 和 `backend/src/shared/protocol.ts`。两份文件都是可独立编译的源码，随契约一起提交。不要直接编辑生成文件。
-3. 分别更新 HTTP 参数校验、命令处理、浏览器交互和行为测试。同步工具只生成类型、路径与常量，不替代服务端运行时校验。
-4. 运行 `npm run check:web` 和受影响的前后端测试。新后端可直接消费 JSON 契约，无需加载 Vue 或旧 SDK。
+2. 在根目录执行 `npm run sync:contracts`，更新并提交 `frontend/src/shared/protocol.ts`。Rust 编译时直接嵌入 `openapi.json`。仅需对照旧 TS 服务时使用 `node contracts/sync.mjs --check --legacy`，去掉 `--check` 才会同时生成旧服务源码。
+3. 更新 [Rust 参数校验](../backend/crates/service/src/protocol.rs)、路由、命令处理、浏览器交互和行为测试。限额、响应和 WebSocket 帧也要与协议保持一致。
+4. 运行 `npm run check:web` 和受影响的前后端测试。设置 `PIX_CHECK_LEGACY=1` 时，协议测试还会检查旧 TS 服务的依赖方向。
 
 同步工具仅处理本项目使用的 JSON Schema 子集，包括本地命名引用、固定字段对象、字典、数组、枚举、字面值和联合类型。新增结构时同时更新生成与校验。前端页面状态、草稿、网络客户端、Node 流和 SDK 会话均在协议之外。
 
@@ -22,6 +22,6 @@
 
 ## 后端分层
 
-`backend/src/service/web-host.ts` 持有唯一执行位、请求收据、超时与停止优先级。它只依赖 `agent/port.ts` 声明的操作与事件。服务先准备附件，再调用 `execute`。收到 `accepted` 后确认请求，收到进度事件后生成浏览器帧。待 `execute` 结束后裁决最终状态，调用 `finish` 落盘。
+[服务层](../backend/crates/service/src/lib.rs) 持有唯一执行位、请求收据、超时与停止优先级。它通过 [AgentCore](../backend/crates/agent-api/src/lib.rs) 调用内核。服务先准备附件，再调用 `execute`。收到 `Accepted` 后确认请求，收到进度事件后生成浏览器帧。待 `execute` 结束后裁决最终状态，调用 `finish` 落盘。
 
-`backend/src/agent/pi-agent.ts` 管理 SDK 监听、历史索引、回答合并、上下文修复、重试及压缩事件。监听器在每次执行结束时解除。内核不发送 HTTP 响应，也不拥有浏览器连接。服务设置通过独立的模型操作和配置存储接口注入。`backend/src/main/index.ts` 负责装配和进程退出清理。
+[内核](../backend/crates/agent-core/) 管理模型循环、历史索引、回答合并、上下文修复、重试和压缩。内核不发送 HTTP 响应，也不拥有浏览器连接。[server](../backend/crates/server/src/main.rs) 将内核、服务和存储装配在同一进程内，并负责退出清理。

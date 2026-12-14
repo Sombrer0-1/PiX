@@ -8,7 +8,7 @@ User=pix
 Group=pix
 WorkingDirectory=/opt/pix-lite/current/backend
 EnvironmentFile=/etc/pix-lite.env
-ExecStart=/usr/bin/node --max-old-space-size=512 dist/main/main/index.js
+ExecStart=/opt/pix-lite/current/backend/pix-backend
 Restart=on-failure
 TimeoutStopSec=20s
 KillMode=control-group

@@ -1,4 +1,4 @@
-// Project the small JSON Schema vocabulary used by PiX into standalone client and server sources.
+// Rust embeds openapi.json directly. Only the legacy TS server needs a second generated copy.
 // Do not infer optional properties, strings or catch-all objects from unsupported schemas.
 import { readFileSync, writeFileSync } from "node:fs";
 
@@ -65,7 +65,7 @@ for (const [name, commands] of [["Command", "WebCommand"], ["Settings", "Setting
 }
 lines.push("", "export type WebSuccess<T> = { success: true; data: T };", "export type WebResult<T> = WebSuccess<T> | WebFailure;", "");
 const source = lines.join("\n");
-for (const project of ["frontend", "backend"]) {
+for (const project of process.argv.includes("--legacy") ? ["frontend", "backend"] : ["frontend"]) {
   const target = new URL("../" + project + "/src/shared/protocol.ts", import.meta.url);
   if (!check) writeFileSync(target, source);
   else if (readFileSync(target, "utf8").replaceAll("\r\n", "\n") !== source) {
