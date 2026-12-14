@@ -1,0 +1,121 @@
+/**
+ * PiX CSS Custom Properties
+ *
+ * Clean, light, modern design language.
+ * White theme with subtle depth and clear visual hierarchy.
+ */
+
+:root {
+  /* ── Background colors ── */
+  --pix-bg-app: #ffffff;
+  --pix-bg-left: #f8f9fb;
+  --pix-bg-content: #ffffff;
+  --pix-bg-right: #f7f8fc;
+  --pix-bg-bottom: #ffffff;
+  --pix-bg-topbar: #ffffff;
+  --pix-bg-hover: #f2f3fb;
+  --pix-bg-active: #ebe9ff;
+  --pix-bg-card: #ffffff;
+  --pix-bg-code: #f6f7fb;
+  --pix-bg-input: #ffffff;
+  --pix-bg-elevated: #ffffff;
+
+  /* ── Border colors ── */
+  --pix-border: #dfe3eb;
+  --pix-border-card: #d5dbe7;
+  --pix-text-body: #151b2c;
+  --pix-border-light: #e8eaf0;
+  --pix-border-focus: #7567f5;
+  --pix-border-subtle: #f0f2f8;
+
+  /* ── Text colors ── */
+  --pix-text-primary: #202737;
+  --pix-text-secondary: #30394b;
+  --pix-text-muted: #697185;
+  --pix-text-inverse: #ffffff;
+  --pix-text-link: #6b5ce7;
+
+  /* ── Accent ── */
+  --pix-accent: #6b5ce7;
+  --pix-accent-hover: #584bcc;
+  --pix-accent-soft: #8b7cf6;
+  --pix-accent-light: #f0edff;
+  --pix-accent-light-hover: #e4e0ff;
+
+  /* ── Status colors ── */
+  --pix-success: #368967;
+  --pix-success-bg: #ecfdf3;
+  --pix-success-light: #d9fbe7;
+  --pix-error: #bf575d;
+  --pix-error-bg: #fff1f2;
+  --pix-error-light: #ffe4e8;
+  --pix-warning: #a16207;
+  --pix-warning-bg: #fff8e6;
+  --pix-warning-light: #ffefc2;
+  --pix-perm-bg: #fffaf0;
+  --pix-perm-border: #d9bf85;
+  --pix-perm-accent: #bb8a35;
+
+  /* ── Spacing scale ── */
+  --pix-space-xs: 6px;
+  --pix-space-sm: 10px;
+  --pix-space-md: 14px;
+  --pix-space-lg: 20px;
+  --pix-space-xl: 24px;
+  --pix-space-2xl: 32px;
+  --pix-space-3xl: 40px;
+
+  /* ── Typography ── */
+  --pix-font-ui: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei UI", sans-serif;
+  --pix-font-mono: ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace;
+
+  /* Font sizes */
+  --pix-text-xs: 12px;
+  --pix-text-sm: 13px;
+  --pix-text-base: 14px;
+  --pix-text-md: 15px;
+  --pix-text-lg: 18px;
+  --pix-text-xl: 22px;
+  --pix-text-2xl: 28px;
+
+  /* Line heights */
+  --pix-leading-tight: 1.45;
+  --pix-leading-base: 1.6;
+  --pix-leading-relaxed: 1.75;
+
+  /* Font weights */
+  --pix-weight-normal: 400;
+  --pix-weight-medium: 500;
+  --pix-weight-semibold: 600;
+  --pix-weight-bold: 700;
+
+  /* ── Border radii ── */
+  --pix-radius-xs: 4px;
+  --pix-radius-sm: 6px;
+  --pix-radius-md: 8px;
+  --pix-radius-lg: 12px;
+  --pix-radius-xl: 16px;
+
+  /* ── Shadows ── */
+  --pix-shadow-none: none;
+  --pix-shadow-xs: 0 1px 2px rgba(24, 32, 56, 0.04);
+  --pix-shadow-sm: 0 1px 3px rgba(24, 32, 56, 0.06), 0 1px 2px rgba(24, 32, 56, 0.04);
+  --pix-shadow-md: 0 8px 22px rgba(24, 32, 56, 0.08), 0 1px 3px rgba(24, 32, 56, 0.04);
+  --pix-shadow-lg: 0 16px 38px rgba(24, 32, 56, 0.12), 0 3px 10px rgba(24, 32, 56, 0.06);
+  --pix-shadow-xl: 0 24px 60px rgba(24, 32, 56, 0.14), 0 6px 18px rgba(24, 32, 56, 0.07);
+
+  /* ── Transitions ── */
+  --pix-transition-fast: 120ms ease;
+  --pix-transition-base: 180ms ease;
+  --pix-transition-slow: 250ms ease;
+
+  /* ── Layout ── */
+  --pix-left-width: clamp(242px, 20vw, 286px);
+  --pix-gutter: 24px;
+  --pix-reading: calc(var(--pix-content-max-width) - 48px);
+  --pix-right-width: clamp(282px, 23vw, 332px);
+  --pix-topbar-height: 52px;
+  --pix-window-controls-width: 138px;
+  --pix-window-controls-height: 40px;
+  --pix-content-max-width: 920px;
+}

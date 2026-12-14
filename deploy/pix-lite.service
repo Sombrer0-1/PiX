@@ -6,7 +6,7 @@ After=network.target
 Type=simple
 User=pix
 Group=pix
-WorkingDirectory=/opt/pix-lite/current/pix
+WorkingDirectory=/opt/pix-lite/current/backend
 EnvironmentFile=/etc/pix-lite.env
 ExecStart=/usr/bin/node --max-old-space-size=512 dist/main/main/index.js
 Restart=on-failure

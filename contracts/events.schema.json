@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "WebFrame",
+  "description": "bootId 不同、序号间断或收到 refresh 时重新获取状态。同一 bootId 的旧帧丢弃。run 携带当前轮完整视图。",
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["bootId", "seq", "type"],
+      "properties": {
+        "bootId": { "$ref": "./openapi.json#/components/schemas/Id" },
+        "seq": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "type": { "const": "ready" }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["bootId", "seq", "type", "sessionId", "run", "pending"],
+      "properties": {
+        "bootId": { "$ref": "./openapi.json#/components/schemas/Id" },
+        "seq": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "type": { "const": "run" },
+        "sessionId": { "$ref": "./openapi.json#/components/schemas/Id" },
+        "run": { "$ref": "./openapi.json#/components/schemas/RunView" },
+        "usage": { "$ref": "./openapi.json#/components/schemas/SessionUsage" },
+        "pending": {
+          "anyOf": [
+            { "$ref": "./openapi.json#/components/schemas/RequestUserInputRequest" },
+            { "type": "null" }
+          ]
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["bootId", "seq", "type", "sessionId"],
+      "properties": {
+        "bootId": { "$ref": "./openapi.json#/components/schemas/Id" },
+        "seq": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "type": { "const": "refresh" },
+        "sessionId": { "$ref": "./openapi.json#/components/schemas/Id" }
+      }
+    }
+  ]
+}

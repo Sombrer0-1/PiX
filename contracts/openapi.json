@@ -1,0 +1,1484 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "PiX Lite Web",
+    "version": "1.0.0",
+    "description": "同源 HTTP 和 WebSocket。请求结果按命令各分支的 x-result 匹配。文件下载使用服务返回的 ID。"
+  },
+  "security": [
+    {
+      "session": []
+    }
+  ],
+  "x-pix": {
+    "version": 1,
+    "limits": {
+      "promptUtf8Bytes": 32768,
+      "answerUtf8Bytes": 131072,
+      "maxFilesPerPrompt": 4,
+      "uploadBytes": 16777216,
+      "uploadTotalBytes": 33554432,
+      "publishBytes": 33554432,
+      "jsonBytes": 65536,
+      "providerConfigBytes": 1048576,
+      "nameCodePoints": 160,
+      "historyPageRuns": 20,
+      "historyPageBytes": 524288,
+      "sessionPageSize": 30,
+      "answerCodePoints": 2000,
+      "sessionNameMinCodePoints": 1,
+      "sessionNameMaxCodePoints": 80,
+      "titleCodePoints": 28,
+      "loginFailures": 5,
+      "loginLockSeconds": 60,
+      "sessionMaxAgeMs": 604800000,
+      "maxTickets": 4,
+      "maxSocketsPerTicket": 4,
+      "coalesceMs": 50,
+      "slowSocketBytes": 1048576,
+      "pingMs": 30000,
+      "reconnectDelaysMs": [
+        1000,
+        2000,
+        4000,
+        8000,
+        15000
+      ],
+      "pollMs": 3000,
+      "frameBufferCount": 64,
+      "frameBufferBytes": 1048576,
+      "maxModelTurns": 20,
+      "runBudgetMs": 600000,
+      "inputWaitMs": 1800000,
+      "inlineTextBytes": 32768,
+      "imageBytes": 4194304,
+      "imageTotalBytes": 8388608,
+      "imagePixels": 16000000,
+      "officeExpandBytes": 67108864,
+      "officeMembers": 2000,
+      "sessionSoftBytes": 16777216,
+      "sessionHardBytes": 33554432,
+      "uploadTtlMs": 86400000,
+      "minFreeBytes": 268435456,
+      "draftSlots": 16
+    },
+    "cookie": "pix_session",
+    "sentinel": "__PIX_KEY_MASKED__",
+    "httpErrors": ["INVALID", "NOT_FOUND", "METHOD", "UNAUTHENTICATED", "ORIGIN", "BUSY", "STALE_SESSION", "STALE_HEAD", "STALE_INPUT", "ID_CONFLICT", "MODEL_REQUIRED", "TOO_LARGE", "UNSUPPORTED", "BAD_FILE", "BAD_CONFIG", "RATE_LIMIT", "UNAVAILABLE", "STORAGE", "INTERNAL"],
+    "runErrors": ["MODEL_ERROR", "TIMEOUT", "INTERRUPTED", "LIMIT"],
+    "terminal": ["completed", "cancelled", "failed", "interrupted"]
+  },
+  "paths": {
+    "/api/health": {
+      "get": {
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "存活",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["ok"],
+                  "properties": {
+                    "ok": { "const": true }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "失败。消息可向用户展示。",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/WebFailure" }
+              }
+            }
+          }
+        },
+        "operationId": "health"
+      }
+    },
+    "/api/login": {
+      "post": {
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["token"],
+                "properties": {
+                  "token": { "type": "string" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["success", "data"],
+                  "properties": {
+                    "success": { "const": true },
+                    "data": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["expiresAt"],
+                      "properties": {
+                        "expiresAt": {
+                          "type": "string",
+                          "format": "date-time"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "失败。消息可向用户展示。",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/WebFailure" }
+              }
+            }
+          }
+        },
+        "security": [],
+        "operationId": "login"
+      }
+    },
+    "/api/logout": {
+      "post": {
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {}
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["success", "data"],
+                  "properties": {
+                    "success": { "const": true },
+                    "data": { "type": "null" }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "失败。消息可向用户展示。",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/WebFailure" }
+              }
+            }
+          }
+        },
+        "operationId": "logout"
+      }
+    },
+    "/api/state": {
+      "get": {
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["success", "data"],
+                  "properties": {
+                    "success": { "const": true },
+                    "data": { "$ref": "#/components/schemas/WebState" }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "失败。消息可向用户展示。",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/WebFailure" }
+              }
+            }
+          }
+        },
+        "operationId": "state"
+      }
+    },
+    "/api/sessions": {
+      "get": {
+        "parameters": [
+          {
+            "name": "before",
+            "in": "query",
+            "required": false,
+            "schema": { "$ref": "#/components/schemas/Id" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["success", "data"],
+                  "properties": {
+                    "success": { "const": true },
+                    "data": { "$ref": "#/components/schemas/SessionPage" }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "失败。消息可向用户展示。",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/WebFailure" }
+              }
+            }
+          }
+        },
+        "operationId": "sessions"
+      }
+    },
+    "/api/history": {
+      "get": {
+        "parameters": [
+          {
+            "name": "sessionId",
+            "in": "query",
+            "required": true,
+            "schema": { "$ref": "#/components/schemas/Id" }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "required": true,
+            "schema": { "$ref": "#/components/schemas/Id" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["success", "data"],
+                  "properties": {
+                    "success": { "const": true },
+                    "data": { "$ref": "#/components/schemas/HistoryPage" }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "失败。消息可向用户展示。",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/WebFailure" }
+              }
+            }
+          }
+        },
+        "operationId": "history"
+      }
+    },
+    "/api/command": {
+      "post": {
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/WebCommand" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "命令已完成或重复提交已确认",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["success", "data"],
+                  "properties": {
+                    "success": { "const": true },
+                    "data": {
+                      "anyOf": [
+                        { "$ref": "#/components/schemas/Receipt" },
+                        { "$ref": "#/components/schemas/WebState" },
+                        {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": ["phase"],
+                          "properties": {
+                            "phase": { "$ref": "#/components/schemas/RunPhase" }
+                          }
+                        },
+                        { "type": "null" }
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "用户消息已持久化，执行结果通过状态和事件获取",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["success", "data"],
+                  "properties": {
+                    "success": { "const": true },
+                    "data": { "$ref": "#/components/schemas/Receipt" }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "失败。消息可向用户展示。",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/WebFailure" }
+              }
+            }
+          }
+        },
+        "description": "同一次提交沿用 requestId、base、正文和文件顺序。停止单独发送 abort。",
+        "operationId": "command"
+      }
+    },
+    "/api/settings": {
+      "post": {
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/SettingsCommand" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["success", "data"],
+                  "properties": {
+                    "success": { "const": true },
+                    "data": {
+                      "anyOf": [
+                        { "$ref": "#/components/schemas/AuthStatusMap" },
+                        {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": ["models"],
+                          "properties": {
+                            "models": {
+                              "type": "array",
+                              "items": { "$ref": "#/components/schemas/ModelInfo" }
+                            }
+                          }
+                        },
+                        {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": ["providers"],
+                          "properties": {
+                            "providers": {
+                              "type": "object",
+                              "additionalProperties": { "$ref": "#/components/schemas/CustomProviderConfig" }
+                            },
+                            "schemaError": { "type": "string" }
+                          }
+                        },
+                        { "type": "null" },
+                        {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": ["models"],
+                          "properties": {
+                            "models": {
+                              "type": "array",
+                              "items": { "$ref": "#/components/schemas/FetchedProviderModel" }
+                            }
+                          }
+                        },
+                        {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": ["sessionActive"],
+                          "properties": {
+                            "sessionActive": { "type": "boolean" },
+                            "schemaError": { "type": "string" }
+                          }
+                        },
+                        { "$ref": "#/components/schemas/Preferences" },
+                        { "$ref": "#/components/schemas/WebSession" }
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "失败。消息可向用户展示。",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/WebFailure" }
+              }
+            }
+          }
+        },
+        "operationId": "settings"
+      }
+    },
+    "/api/files": {
+      "post": {
+        "description": "X-Pix-Name 使用 encodeURIComponent 编码原文件名。",
+        "parameters": [
+          {
+            "name": "sessionId",
+            "in": "query",
+            "required": true,
+            "schema": { "$ref": "#/components/schemas/Id" }
+          },
+          {
+            "name": "X-Pix-Name",
+            "in": "header",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["success", "data"],
+                  "properties": {
+                    "success": { "const": true },
+                    "data": { "$ref": "#/components/schemas/FileRef" }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "失败。消息可向用户展示。",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/WebFailure" }
+              }
+            }
+          }
+        },
+        "operationId": "files"
+      }
+    },
+    "/api/files/{sessionId}/{fileId}": {
+      "get": {
+        "parameters": [
+          {
+            "name": "sessionId",
+            "in": "path",
+            "required": true,
+            "schema": { "$ref": "#/components/schemas/Id" }
+          },
+          {
+            "name": "fileId",
+            "in": "path",
+            "required": true,
+            "schema": { "$ref": "#/components/schemas/Id" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "附件或交付的文件副本",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "失败。消息可向用户展示。",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/WebFailure" }
+              }
+            }
+          }
+        },
+        "operationId": "download"
+      }
+    },
+    "/ws": {
+      "get": {
+        "description": "升级为 WebSocket。事件定义见 events.schema.json。先 ready 后同步快照。",
+        "responses": {
+          "101": {
+            "description": "Switching Protocols"
+          },
+          "default": {
+            "description": "失败。消息可向用户展示。",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/WebFailure" }
+              }
+            }
+          }
+        },
+        "operationId": "ws"
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "session": {
+        "type": "apiKey",
+        "in": "cookie",
+        "name": "pix_session"
+      }
+    },
+    "schemas": {
+      "Id": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 256,
+        "pattern": "^[^\\u0000-\\u001f\\u007f\\\\/]+$"
+      },
+      "ThinkingLevel": {
+        "type": "string",
+        "enum": ["off", "minimal", "low", "medium", "high", "xhigh"]
+      },
+      "OfficeStatus": {
+        "type": "string",
+        "enum": ["ready", "unavailable"]
+      },
+      "ErrorCode": {
+        "type": "string",
+        "enum": ["INVALID", "NOT_FOUND", "METHOD", "UNAUTHENTICATED", "ORIGIN", "BUSY", "STALE_SESSION", "STALE_HEAD", "STALE_INPUT", "ID_CONFLICT", "MODEL_REQUIRED", "TOO_LARGE", "UNSUPPORTED", "BAD_FILE", "BAD_CONFIG", "RATE_LIMIT", "UNAVAILABLE", "STORAGE", "INTERNAL", "MODEL_ERROR", "TIMEOUT", "INTERRUPTED", "LIMIT"]
+      },
+      "WebFailure": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["success", "code", "error", "retryable"],
+        "properties": {
+          "success": { "const": false },
+          "code": { "$ref": "#/components/schemas/ErrorCode" },
+          "error": { "type": "string" },
+          "retryable": { "type": "boolean" }
+        }
+      },
+      "WebError": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["code", "message", "retryable"],
+        "properties": {
+          "code": { "$ref": "#/components/schemas/ErrorCode" },
+          "message": { "type": "string" },
+          "retryable": { "type": "boolean" }
+        }
+      },
+      "FileRef": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "name", "kind", "size", "source"],
+        "properties": {
+          "id": { "$ref": "#/components/schemas/Id" },
+          "name": { "type": "string" },
+          "kind": {
+            "type": "string",
+            "enum": ["text", "image", "file"]
+          },
+          "size": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "source": {
+            "type": "string",
+            "enum": ["upload", "result"]
+          }
+        }
+      },
+      "SessionRow": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "title", "created", "modified"],
+        "properties": {
+          "id": { "$ref": "#/components/schemas/Id" },
+          "title": { "type": "string" },
+          "created": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "modified": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "SessionPage": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["sessions", "before"],
+        "properties": {
+          "sessions": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/SessionRow" }
+          },
+          "before": {
+            "anyOf": [
+              { "$ref": "#/components/schemas/Id" },
+              { "type": "null" }
+            ]
+          }
+        }
+      },
+      "RequestUserInputOption": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["label"],
+        "properties": {
+          "label": { "type": "string" },
+          "description": { "type": "string" }
+        }
+      },
+      "RequestUserInputQuestion": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "header", "question"],
+        "properties": {
+          "id": { "type": "string" },
+          "header": { "type": "string" },
+          "question": { "type": "string" },
+          "options": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/RequestUserInputOption" }
+          }
+        }
+      },
+      "RequestUserInputRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "questions"],
+        "properties": {
+          "id": { "type": "string" },
+          "questions": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/RequestUserInputQuestion" }
+          },
+          "purpose": {
+            "type": "string",
+            "enum": ["tool_approval", "project_agent_trust"]
+          }
+        }
+      },
+      "RequestUserInputResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "answers"],
+        "properties": {
+          "id": { "type": "string" },
+          "answers": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string",
+              "maxLength": 2000
+            }
+          },
+          "cancelled": { "type": "boolean" }
+        }
+      },
+      "RunPhase": {
+        "type": "string",
+        "enum": ["preparing", "running", "waiting_input", "retrying", "compacting", "stopping", "completed", "cancelled", "failed", "interrupted"]
+      },
+      "RunView": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "text", "inputs", "answer", "results", "phase", "startedAt"],
+        "properties": {
+          "id": { "$ref": "#/components/schemas/Id" },
+          "text": { "type": "string" },
+          "inputs": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/FileRef" }
+          },
+          "answer": { "type": "string" },
+          "results": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/FileRef" }
+          },
+          "phase": { "$ref": "#/components/schemas/RunPhase" },
+          "startedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "endedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "activity": { "type": "string" },
+          "failure": { "$ref": "#/components/schemas/WebError" }
+        }
+      },
+      "WebSession": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["sessionId", "thinkingLevel", "executionMode", "modelReady", "head"],
+        "properties": {
+          "sessionId": { "$ref": "#/components/schemas/Id" },
+          "thinkingLevel": { "$ref": "#/components/schemas/ThinkingLevel" },
+          "executionMode": {
+            "type": "string",
+            "enum": ["approval", "unattended", "read-only"]
+          },
+          "modelReady": { "type": "boolean" },
+          "head": {
+            "anyOf": [
+              { "$ref": "#/components/schemas/Id" },
+              { "type": "null" }
+            ]
+          },
+          "sessionName": { "type": "string" },
+          "model": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["provider", "id"],
+            "properties": {
+              "provider": { "type": "string" },
+              "id": { "type": "string" }
+            }
+          },
+          "acp": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["enabled", "locked"],
+            "properties": {
+              "enabled": { "type": "boolean" },
+              "locked": { "type": "boolean" }
+            }
+          }
+        }
+      },
+      "Cursor": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["bootId", "seq"],
+        "properties": {
+          "bootId": { "$ref": "#/components/schemas/Id" },
+          "seq": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "HistoryPage": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["runs", "before"],
+        "properties": {
+          "runs": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/RunView" }
+          },
+          "before": {
+            "anyOf": [
+              { "$ref": "#/components/schemas/Id" },
+              { "type": "null" }
+            ]
+          }
+        }
+      },
+      "SessionUsage": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["tokens", "cost"],
+        "properties": {
+          "tokens": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["input", "output", "cacheRead", "cacheWrite", "total"],
+            "properties": {
+              "input": { "type": "number" },
+              "output": { "type": "number" },
+              "cacheRead": { "type": "number" },
+              "cacheWrite": { "type": "number" },
+              "total": { "type": "number" }
+            }
+          },
+          "cost": { "type": "number" },
+          "contextUsage": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["tokens", "contextWindow", "percent"],
+            "properties": {
+              "tokens": {
+                "anyOf": [
+                  { "type": "number" },
+                  { "type": "null" }
+                ]
+              },
+              "contextWindow": { "type": "number" },
+              "percent": {
+                "anyOf": [
+                  { "type": "number" },
+                  { "type": "null" }
+                ]
+              }
+            }
+          }
+        }
+      },
+      "WebState": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["bootId", "seq", "runs", "before", "session", "pending", "office", "mock"],
+        "properties": {
+          "bootId": { "$ref": "#/components/schemas/Id" },
+          "seq": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "runs": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/RunView" }
+          },
+          "before": {
+            "anyOf": [
+              { "$ref": "#/components/schemas/Id" },
+              { "type": "null" }
+            ]
+          },
+          "session": { "$ref": "#/components/schemas/WebSession" },
+          "usage": { "$ref": "#/components/schemas/SessionUsage" },
+          "pending": {
+            "anyOf": [
+              { "$ref": "#/components/schemas/RequestUserInputRequest" },
+              { "type": "null" }
+            ]
+          },
+          "office": { "$ref": "#/components/schemas/OfficeStatus" },
+          "mock": { "type": "boolean" }
+        }
+      },
+      "Receipt": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["sessionId", "runId", "replayed"],
+        "properties": {
+          "sessionId": { "$ref": "#/components/schemas/Id" },
+          "runId": { "$ref": "#/components/schemas/Id" },
+          "replayed": { "type": "boolean" }
+        }
+      },
+      "ModelInfo": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["provider", "id"],
+        "properties": {
+          "provider": { "type": "string" },
+          "id": { "type": "string" },
+          "contextWindow": { "type": "number" },
+          "reasoning": { "type": "boolean" },
+          "thinkingLevels": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/ThinkingLevel" }
+          },
+          "input": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": ["text", "image"]
+            }
+          },
+          "thinkingLevelMap": {
+            "type": "object",
+            "additionalProperties": {
+              "anyOf": [
+                { "type": "string" },
+                { "type": "null" }
+              ]
+            }
+          }
+        }
+      },
+      "AuthStatusMap": {
+        "type": "object",
+        "additionalProperties": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["provider", "configured"],
+          "properties": {
+            "provider": { "type": "string" },
+            "configured": { "type": "boolean" },
+            "source": {
+              "type": "string",
+              "enum": ["stored", "runtime", "environment", "fallback", "models_json_key", "models_json_command"]
+            },
+            "label": { "type": "string" }
+          }
+        }
+      },
+      "CustomApi": {
+        "type": "string",
+        "enum": ["anthropic-messages", "openai-completions", "openai-responses", "google-generative-ai"]
+      },
+      "CustomModelConfig": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id"],
+        "properties": {
+          "id": { "type": "string" },
+          "name": { "type": "string" },
+          "reasoning": { "type": "boolean" },
+          "input": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": ["text", "image"]
+            }
+          },
+          "contextWindow": { "type": "number" },
+          "maxTokens": { "type": "number" },
+          "cost": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["input", "output", "cacheRead", "cacheWrite"],
+            "properties": {
+              "input": { "type": "number" },
+              "output": { "type": "number" },
+              "cacheRead": { "type": "number" },
+              "cacheWrite": { "type": "number" }
+            }
+          },
+          "thinkingLevelMap": {
+            "type": "object",
+            "additionalProperties": {
+              "anyOf": [
+                { "type": "string" },
+                { "type": "null" }
+              ]
+            }
+          },
+          "baseUrl": { "type": "string" },
+          "api": { "$ref": "#/components/schemas/CustomApi" },
+          "headers": {
+            "type": "object",
+            "additionalProperties": { "type": "string" }
+          },
+          "compat": {
+            "type": "object",
+            "additionalProperties": {}
+          }
+        }
+      },
+      "CustomProviderConfig": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "name": { "type": "string" },
+          "baseUrl": { "type": "string" },
+          "api": { "$ref": "#/components/schemas/CustomApi" },
+          "headers": {
+            "type": "object",
+            "additionalProperties": { "type": "string" }
+          },
+          "compat": {
+            "type": "object",
+            "additionalProperties": {}
+          },
+          "apiKey": { "type": "string" },
+          "authHeader": { "type": "boolean" },
+          "models": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/CustomModelConfig" }
+          },
+          "modelOverrides": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "additionalProperties": {}
+            }
+          }
+        }
+      },
+      "ProviderEdit": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "name": { "type": "string" },
+          "baseUrl": { "type": "string" },
+          "api": { "$ref": "#/components/schemas/CustomApi" },
+          "headers": {
+            "type": "object",
+            "additionalProperties": { "type": "string" }
+          },
+          "compat": {
+            "type": "object",
+            "additionalProperties": {}
+          },
+          "apiKey": {
+            "anyOf": [
+              { "type": "string" },
+              { "type": "null" }
+            ]
+          },
+          "authHeader": { "type": "boolean" },
+          "models": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/CustomModelConfig" }
+          },
+          "modelOverrides": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "additionalProperties": {}
+            }
+          }
+        }
+      },
+      "FetchedProviderModel": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id"],
+        "properties": {
+          "id": { "type": "string" },
+          "name": { "type": "string" },
+          "contextWindow": { "type": "number" },
+          "maxTokens": { "type": "number" }
+        }
+      },
+      "Preferences": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["defaultProvider", "defaultModel", "defaultThinkingLevel", "defaultAcp", "takeHerEyes", "executionMode", "compactEnabled", "retryEnabled", "autoResizeImages", "blockImages", "enabledModels", "transport"],
+        "properties": {
+          "defaultProvider": {
+            "anyOf": [
+              { "type": "string" },
+              { "type": "null" }
+            ]
+          },
+          "defaultModel": {
+            "anyOf": [
+              { "type": "string" },
+              { "type": "null" }
+            ]
+          },
+          "defaultThinkingLevel": { "$ref": "#/components/schemas/ThinkingLevel" },
+          "defaultAcp": { "type": "boolean" },
+          "takeHerEyes": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["enabled"],
+            "properties": {
+              "enabled": { "type": "boolean" },
+              "provider": { "type": "string" },
+              "modelId": { "type": "string" }
+            }
+          },
+          "executionMode": {
+            "type": "string",
+            "enum": ["approval", "unattended", "read-only"]
+          },
+          "compactEnabled": { "type": "boolean" },
+          "retryEnabled": { "type": "boolean" },
+          "autoResizeImages": { "type": "boolean" },
+          "blockImages": { "type": "boolean" },
+          "enabledModels": {
+            "anyOf": [
+              {
+                "type": "array",
+                "items": { "type": "string" }
+              },
+              { "type": "null" }
+            ]
+          },
+          "transport": {
+            "type": "string",
+            "enum": ["auto", "sse", "websocket"]
+          }
+        }
+      },
+      "PreferenceChanges": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "defaultProvider": {
+            "anyOf": [
+              { "type": "string" },
+              { "type": "null" }
+            ]
+          },
+          "defaultModel": {
+            "anyOf": [
+              { "type": "string" },
+              { "type": "null" }
+            ]
+          },
+          "defaultThinkingLevel": { "$ref": "#/components/schemas/ThinkingLevel" },
+          "defaultAcp": { "type": "boolean" },
+          "takeHerEyes": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["enabled"],
+            "properties": {
+              "enabled": { "type": "boolean" },
+              "provider": { "type": "string" },
+              "modelId": { "type": "string" }
+            }
+          },
+          "executionMode": {
+            "type": "string",
+            "enum": ["approval", "unattended", "read-only"]
+          },
+          "compactEnabled": { "type": "boolean" },
+          "retryEnabled": { "type": "boolean" },
+          "autoResizeImages": { "type": "boolean" },
+          "blockImages": { "type": "boolean" },
+          "enabledModels": {
+            "anyOf": [
+              {
+                "type": "array",
+                "items": { "type": "string" }
+              },
+              { "type": "null" }
+            ]
+          },
+          "transport": {
+            "type": "string",
+            "enum": ["auto", "sse", "websocket"]
+          }
+        }
+      },
+      "PromptRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["type", "sessionId", "requestId", "base", "message", "fileIds"],
+        "properties": {
+          "type": { "const": "prompt" },
+          "sessionId": { "$ref": "#/components/schemas/Id" },
+          "requestId": { "$ref": "#/components/schemas/Id" },
+          "base": {
+            "anyOf": [
+              { "$ref": "#/components/schemas/Id" },
+              { "type": "null" }
+            ]
+          },
+          "message": { "type": "string" },
+          "fileIds": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/Id" },
+            "maxItems": 4,
+            "uniqueItems": true
+          }
+        },
+        "x-result": { "$ref": "#/components/schemas/Receipt" }
+      },
+      "WebCommand": {
+        "oneOf": [
+          { "$ref": "#/components/schemas/PromptRequest" },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["type", "sessionId"],
+            "properties": {
+              "type": { "const": "new_session" },
+              "sessionId": { "$ref": "#/components/schemas/Id" }
+            },
+            "x-result": { "$ref": "#/components/schemas/WebState" }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["type", "sessionId", "targetId"],
+            "properties": {
+              "type": { "const": "switch_session" },
+              "sessionId": { "$ref": "#/components/schemas/Id" },
+              "targetId": { "$ref": "#/components/schemas/Id" }
+            },
+            "x-result": { "$ref": "#/components/schemas/WebState" }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["type", "sessionId", "runId"],
+            "properties": {
+              "type": { "const": "abort" },
+              "sessionId": { "$ref": "#/components/schemas/Id" },
+              "runId": { "$ref": "#/components/schemas/Id" }
+            },
+            "x-result": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["phase"],
+              "properties": {
+                "phase": { "$ref": "#/components/schemas/RunPhase" }
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["type", "sessionId", "runId", "response"],
+            "properties": {
+              "type": { "const": "respond_user_input" },
+              "sessionId": { "$ref": "#/components/schemas/Id" },
+              "runId": { "$ref": "#/components/schemas/Id" },
+              "response": { "$ref": "#/components/schemas/RequestUserInputResponse" }
+            },
+            "x-result": { "type": "null" }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["type", "sessionId", "name"],
+            "properties": {
+              "type": { "const": "set_session_name" },
+              "sessionId": { "$ref": "#/components/schemas/Id" },
+              "name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 80
+              }
+            },
+            "x-result": { "$ref": "#/components/schemas/WebState" }
+          }
+        ]
+      },
+      "SettingsCommand": {
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["type"],
+            "properties": {
+              "type": { "const": "get_auth_status" },
+              "id": { "type": "string" }
+            },
+            "x-result": { "$ref": "#/components/schemas/AuthStatusMap" }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["type"],
+            "properties": {
+              "type": { "const": "get_available_models" },
+              "id": { "type": "string" }
+            },
+            "x-result": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["models"],
+              "properties": {
+                "models": {
+                  "type": "array",
+                  "items": { "$ref": "#/components/schemas/ModelInfo" }
+                }
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["type"],
+            "properties": {
+              "type": { "const": "get_custom_providers" },
+              "id": { "type": "string" }
+            },
+            "x-result": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["providers"],
+              "properties": {
+                "providers": {
+                  "type": "object",
+                  "additionalProperties": { "$ref": "#/components/schemas/CustomProviderConfig" }
+                },
+                "schemaError": { "type": "string" }
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["type", "provider", "key"],
+            "properties": {
+              "type": { "const": "set_api_key" },
+              "provider": { "type": "string" },
+              "key": { "type": "string" },
+              "id": { "type": "string" }
+            },
+            "x-result": { "type": "null" }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["type", "provider"],
+            "properties": {
+              "type": { "const": "remove_auth" },
+              "provider": { "type": "string" },
+              "id": { "type": "string" }
+            },
+            "x-result": { "type": "null" }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["type", "baseUrl", "api"],
+            "properties": {
+              "type": { "const": "fetch_provider_models" },
+              "baseUrl": { "type": "string" },
+              "api": { "$ref": "#/components/schemas/CustomApi" },
+              "id": { "type": "string" },
+              "apiKey": { "type": "string" },
+              "providerName": { "type": "string" }
+            },
+            "x-result": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["models"],
+              "properties": {
+                "models": {
+                  "type": "array",
+                  "items": { "$ref": "#/components/schemas/FetchedProviderModel" }
+                }
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["type", "providers"],
+            "properties": {
+              "type": { "const": "set_custom_providers" },
+              "providers": {
+                "type": "object",
+                "additionalProperties": { "$ref": "#/components/schemas/ProviderEdit" }
+              },
+              "id": { "type": "string" }
+            },
+            "x-result": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["sessionActive"],
+              "properties": {
+                "sessionActive": { "type": "boolean" },
+                "schemaError": { "type": "string" }
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["type"],
+            "properties": {
+              "type": { "const": "get_preferences" },
+              "id": { "type": "string" }
+            },
+            "x-result": { "$ref": "#/components/schemas/Preferences" }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["type", "sessionId", "changes"],
+            "properties": {
+              "type": { "const": "save_preferences" },
+              "sessionId": { "$ref": "#/components/schemas/Id" },
+              "changes": { "$ref": "#/components/schemas/PreferenceChanges" },
+              "id": { "type": "string" }
+            },
+            "x-result": { "$ref": "#/components/schemas/Preferences" }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["type", "sessionId", "provider", "modelId"],
+            "properties": {
+              "type": { "const": "set_model" },
+              "sessionId": { "$ref": "#/components/schemas/Id" },
+              "provider": { "type": "string" },
+              "modelId": { "type": "string" },
+              "id": { "type": "string" }
+            },
+            "x-result": { "$ref": "#/components/schemas/WebSession" }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["type", "sessionId", "level"],
+            "properties": {
+              "type": { "const": "set_thinking_level" },
+              "sessionId": { "$ref": "#/components/schemas/Id" },
+              "level": { "$ref": "#/components/schemas/ThinkingLevel" },
+              "id": { "type": "string" }
+            },
+            "x-result": { "$ref": "#/components/schemas/WebSession" }
+          }
+        ]
+      }
+    }
+  }
+}

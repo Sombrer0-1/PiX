@@ -1,0 +1,22 @@
+# Loopback integration example. Set PIX_ORIGIN=http://127.0.0.1:8080 on the API.
+http://127.0.0.1:8080 {
+	bind 127.0.0.1
+
+	@backend path /api /api/* /ws
+	handle @backend {
+		reverse_proxy 127.0.0.1:8787
+	}
+
+	handle {
+		root * /opt/pix-lite/web/current
+		header {
+			X-Content-Type-Options nosniff
+			X-Frame-Options DENY
+			Content-Security-Policy "frame-ancestors 'none'"
+		}
+		@pages path / /workspace /workspace/ /settings /settings/
+		header @pages Cache-Control "no-cache"
+		rewrite @pages /index.html
+		file_server
+	}
+}

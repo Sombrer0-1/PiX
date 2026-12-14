@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 
 const root = new URL("../", import.meta.url);
 const runtimeTests = new URL("packages/pix-runtime/test/", root);
-const mainTests = new URL("pix/src/main/__tests__/", root);
+const mainTests = new URL("backend/src/main/__tests__/", root);
 
 let failures = 0;
 function run(args, cwd) {
@@ -26,5 +26,5 @@ function runSuite(dir, cwd) {
 }
 
 runSuite(runtimeTests, root);
-runSuite(mainTests, new URL("pix/", root));
+runSuite(mainTests, new URL("backend/", root));
 process.exitCode = failures === 0 ? 0 : 1;
