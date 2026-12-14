@@ -305,19 +305,8 @@ watch(() => false, () => {
       </div>
     </div>
 
-    <!-- Agent tasks card (app-level tasks; above the Shell background card).
-         WSL projects hide the Shell background card below but keep this entry.
-         1.5 (P2): the panel is replaced by the launcher (status line + InputCard
-         + notification center, whose mount point moved inside the launcher). -->
-    <div class="info-card">
-      <div class="card-title-row">
-        <span class="card-title">Agent 任务</span>
-      </div>
-      
-    </div>
-
-    <!-- Background tasks card (hidden on WSL projects; the agent task entry above stays) -->
-    <div v-if="backgroundTasks.length > 0 && !isWsl" class="info-card">
+    <!-- Background shell tasks (local only; agent-task UI removed in lite) -->
+    <div v-if="backgroundTasks.length > 0" class="info-card">
       <div class="card-title-row">
         <span class="card-title">Shell 后台任务</span>
         <button

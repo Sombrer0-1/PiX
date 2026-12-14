@@ -13,7 +13,6 @@ import { useWorkspaceRpc } from "../composables/useWorkspaceRpc";
 import type { ModelInfo, ThinkingLevel } from "@/types/rpc";
 import { thinkingLevelItems } from "../utils/thinking-labels";
 import { toPlain } from "../utils/plain";
-import { AGENT_TASK_DEFAULT_RUNNING_SLOTS, AGENT_TASK_MAX_RUNNING_SLOTS } from "@earendil-works/pix-runtime/shared/agent-task-types";
 import SettingsGroup from "../components/settings/SettingsGroup.vue";
 import SettingsRow from "../components/settings/SettingsRow.vue";
 import WindowTitlebar from "../components/layout/WindowTitlebar.vue";
@@ -62,11 +61,11 @@ const sections: {
   },
   {
     key: "plan",
-    label: "规划与任务",
+    label: "规划",
     icon: "mdi-clipboard-list-outline",
     group: "使用偏好",
-    description: "配置规划模型与后台 Agent 任务。",
-    keywords: "规划模型 思考强度 自动后台 阈值 子 Agent 并发 排队",
+    description: "配置规划模型。",
+    keywords: "规划模型 思考强度",
   },
   {
     key: "images",
@@ -228,21 +227,6 @@ const planModelKey = ref("");
 const planThinkingLevel = ref<ThinkingLevel | "">("");
 const enableProductAnalytics = ref(false);
 
-// 1.4.1: auto-background threshold for foreground agent tasks (ms);
-// 0 = off. Hydrated from the store on mount, which defaults absent to 0.
-const autoBackgroundMs = ref(0);
-const agentTaskMaxConcurrent = ref(AGENT_TASK_DEFAULT_RUNNING_SLOTS);
-const agentTaskConcurrentTicks: Record<number, string> = {
-  1: "1",
-  2: "2",
-  3: "3",
-  4: "4",
-  5: "5",
-  6: "6",
-  7: "7",
-  8: "8",
-};
-
 const shellPath = ref("");
 const shellCommandPrefix = ref("");
 const npmCommand = ref("");
@@ -326,8 +310,6 @@ const formSnapshot = computed(() =>
     planModelKey.value,
     planThinkingLevel.value,
     enableProductAnalytics.value,
-    autoBackgroundMs.value,
-    agentTaskMaxConcurrent.value,
     shellPath.value,
     shellCommandPrefix.value,
     npmCommand.value,
@@ -497,12 +479,6 @@ const planThinkingLevelItems: Array<{ title: string; value: ThinkingLevel | "" }
 ];
 
 // 1.4.1: auto-background threshold choices; 0 = off (never auto-background).
-const autoBackgroundMsItems: Array<{ title: string; value: number }> = [
-  { title: "关闭", value: 0 },
-  { title: "1 分钟", value: 60_000 },
-  { title: "2 分钟", value: 120_000 },
-  { title: "5 分钟", value: 300_000 },
-];
 
 const wslDistroItems = computed(() =>
   settingsStore.wslDistros.map((d) => ({
@@ -577,8 +553,6 @@ async function loadSettings(): Promise<void> {
       : "";
   planThinkingLevel.value = settingsStore.settings.planThinkingLevel ?? "";
   enableProductAnalytics.value = settingsStore.settings.enableProductAnalytics ?? false;
-  autoBackgroundMs.value = settingsStore.autoBackgroundMs;
-  agentTaskMaxConcurrent.value = settingsStore.agentTaskMaxConcurrent;
   defaultAcp.value = settingsStore.settings.defaultAcp === true;
   wslEnabled.value = settingsStore.settings.wsl?.enabled ?? false;
   wslDistro.value = settingsStore.settings.wsl?.distro ?? "";
@@ -701,15 +675,6 @@ async function saveSettings(): Promise<void> {
     return;
   }
   if (
-    !Number.isInteger(agentTaskMaxConcurrent.value) ||
-    agentTaskMaxConcurrent.value < 1 ||
-    agentTaskMaxConcurrent.value > AGENT_TASK_MAX_RUNNING_SLOTS
-  ) {
-    saveError.value = "Agent 并发上限须为 1–8 的整数。";
-    selectSection("plan");
-    return;
-  }
-  if (
     !Number.isInteger(autocompleteMaxVisible.value) ||
     autocompleteMaxVisible.value < 3 ||
     autocompleteMaxVisible.value > 20
@@ -774,8 +739,6 @@ async function saveSettings(): Promise<void> {
       planThinkingLevel: planThinkingLevel.value || undefined,
       enableProductAnalytics: enableProductAnalytics.value,
       // 1.4.1: auto-background threshold; 0 = off.
-      autoBackgroundMs: autoBackgroundMs.value,
-      agentTaskMaxConcurrent: agentTaskMaxConcurrent.value,
       defaultAcp: defaultAcp.value === true ? true : undefined,
       wsl: {
         enabled: wslEnabled.value,
@@ -1090,46 +1053,6 @@ async function downloadAndInstall(): Promise<void> {
                     item-value="value"
                     hide-details
                     data-test="plan-thinking-select"
-                  />
-                </SettingsRow>
-              </SettingsGroup>
-              <SettingsGroup title="Agent 任务">
-                <SettingsRow
-                  title="自动后台化阈值"
-                  control-id="setting-autoBackgroundMs"
-                  description="到达阈值后显示后台提示，父 Agent 仍等待结果；手动转后台或 run_in_background 才会立即返回。"
-                >
-                  <v-select
-                    v-model="autoBackgroundMs"
-                    id="setting-autoBackgroundMs"
-                    aria-label="自动后台化阈值"
-                    density="compact"
-                    :items="autoBackgroundMsItems"
-                    item-title="title"
-                    item-value="value"
-                    hide-details
-                    data-test="auto-background-select"
-                  />
-                </SettingsRow>
-                <SettingsRow
-                  title="子 Agent 并发上限"
-                  control-id="setting-agentTaskMaxConcurrent"
-                  description="运行和等待输入的任务合计，超额排队。"
-                >
-                  <v-slider
-                    v-model="agentTaskMaxConcurrent"
-                    id="setting-agentTaskMaxConcurrent"
-                    aria-label="子 Agent 并发上限"
-                    density="compact"
-                    :min="1"
-                    :max="AGENT_TASK_MAX_RUNNING_SLOTS"
-                    :step="1"
-                    show-ticks="always"
-                    :ticks="agentTaskConcurrentTicks"
-                    tick-size="4"
-                    thumb-label="always"
-                    hide-details
-                    data-test="agent-task-max-concurrent-slider"
                   />
                 </SettingsRow>
               </SettingsGroup>

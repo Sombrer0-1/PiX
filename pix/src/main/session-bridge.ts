@@ -32,7 +32,6 @@ import {
 	ModelRegistry,
 	getAgentDir,
 } from "@earendil-works/pi-coding-agent";
-import { aggregateSubagentUsage, isSubagentDetails } from "@earendil-works/pix-runtime/shared/subagent-types";
 import { btwValidateQuestion, type BtwAskResult } from "../shared/types.js";
 import { createSideQuestionCoordinator, type SideQuestionCoordinator } from "./btw/side-question.js";
 import {
@@ -42,13 +41,8 @@ import {
 	setSessionAcp,
 	type SoloSession,
 } from "@earendil-works/pix-runtime";
-import { SHELL_BACKGROUND_TOOLS } from "@earendil-works/pix-runtime/subagent/subagent-runner.js";
-import { SUBAGENT_TOOL_NAME } from "@earendil-works/pix-runtime/subagent/subagent-tool.js";
-import type { AgentTaskService } from "@earendil-works/pix-runtime/agent-task/agent-task-service.js";
 import type { PlanController, PlanTaskLinkHydration } from "@earendil-works/pix-runtime/plan/plan-controller.js";
 import type { TodoController } from "@earendil-works/pix-runtime/todo/todo-controller.js";
-import type { WorkerThreadWorkflowEngine } from "@earendil-works/pix-runtime/workflow/engine/index.js";
-import type { WorkflowRecorder } from "@earendil-works/pix-runtime/workflow/recorder.js";
 import type { ProductEventCollector } from "./product-event-collector.js";
 type TeamManager = { hasActiveTeam(): boolean; pause(): Promise<void> };
 import {
@@ -125,10 +119,9 @@ export interface SessionBridgeOptions {
 	teamManager?: TeamManager;
 	/** App-level anonymous product-event collector (1.4.0); injected by index.ts. */
 	productEventCollector?: ProductEventCollector;
-	/** App-level agent task service (1.4.1); injected by index.ts. */
-	agentTaskService?: AgentTaskService;
+	/** Lite build: agent-task / workflow services removed. */
+	agentTaskService?: unknown;
 	workflowCacheDir?: string;
-	/** App-level computer-use service (PiX 1.5.0); injected by index.ts for the solo bridge only (team-leader ignores it). */
 	computerUseService?: unknown;
 }
 
@@ -537,7 +530,7 @@ export class SessionBridge {
 	private readonly _role: SessionBridgeRole;
 	private _productEventCollector: ProductEventCollector | undefined;
 	/** App-level agent task service (1.4.1); owned by index.ts, borrowed. */
-	private readonly _agentTaskService: AgentTaskService | undefined;
+	private readonly _agentTaskService: unknown;
 	private readonly _workflowCacheDir: string | undefined;
 	/** App-level computer-use service (PiX 1.5.0); owned by index.ts, solo bridge only. */
 	private _computerUseService: unknown;
@@ -720,14 +713,14 @@ export class SessionBridge {
 		return this._generation?.planController ?? null;
 	}
 
-	/** Solo workflow recorder of the current generation (null for team-leader); ipc-handlers resync against this instance. */
-	getWorkflowRecorder(): WorkflowRecorder | null {
-		return this._generation?.workflowRecorder ?? null;
+	/** Lite build: workflow removed. */
+	getWorkflowRecorder(): null {
+		return null;
 	}
 
-	/** Solo workflow engine of the current generation (null for team-leader); the cancel_run command path cancels through this instance. */
-	getWorkflowEngine(): WorkerThreadWorkflowEngine | null {
-		return this._generation?.workflowEngine ?? null;
+	/** Lite build: workflow removed. */
+	getWorkflowEngine(): null {
+		return null;
 	}
 
 	/** Solo todo controller of the current generation (null for team-leader); ipc-handlers resync against this instance. */
@@ -2419,18 +2412,6 @@ export class SessionBridge {
 			cacheWrite: this._eyeUsage.cacheWrite,
 			cost: this._eyeUsage.cost,
 		};
-		const sessionId = this._session?.sessionId;
-		if (!this._agentTaskService || !sessionId) {
-			return totals;
-		}
-		for (const task of this._agentTaskService.getAll().tasks) {
-			if (task.parentSessionId !== sessionId) continue;
-			totals.input += task.usage.input;
-			totals.output += task.usage.output;
-			totals.cacheRead += task.usage.cacheRead;
-			totals.cacheWrite += task.usage.cacheWrite;
-			totals.cost += task.usage.cost;
-		}
 		return totals;
 	}
 
@@ -2544,10 +2525,6 @@ export class SessionBridge {
 			if (this._role === "single") {
 				const auxiliaryUsage = createEmptyAuxiliaryUsage();
 				const solo = await createSoloSession({
-					runtime: {
-						taskService: this._agentTaskService,
-						workflowCacheDir: this._workflowCacheDir ?? join(agentDir, "workflow-cache"),
-					},
 					context,
 					sessionOptions,
 					preparePlanningPrompt: async (request) => {
@@ -2577,7 +2554,7 @@ export class SessionBridge {
 						auxiliaryUsage.cacheWrite += usage.cacheWrite;
 						auxiliaryUsage.cost += usage.cost;
 					},
-					recordProductEvent: (event) => this._productEventCollector?.record(event),
+					recordProductEvent: (event) => this._productEventCollector?.record(event as never),
 					hostTools: () => {
 						// Computer-use removed in lite build.
 						computerUse = null;
@@ -2588,11 +2565,17 @@ export class SessionBridge {
 				this._authStorage = solo.authStorage;
 				this._mcpAdapter = solo.mcpAdapter;
 				this._applyEnabledModelScope(solo.session);
+				try {
+					const toolNames = solo.session.getActiveToolNames();
+					console.log("[SessionBridge] active tools:", JSON.stringify(toolNames));
+				} catch (err) {
+					console.warn("[SessionBridge] failed to list active tools:", err);
+				}
 				return solo;
 			}
 
 			// The Team leader session supplies project services to the roundtable.
-			const mcpAdapter = new McpAdapter({ allowStdio: !context.isWsl });
+			const mcpAdapter = new McpAdapter({ allowStdio: true });
 			this._mcpAdapter = mcpAdapter;
 			const resourceLoader = new DefaultResourceLoader({
 				cwd,
@@ -2608,7 +2591,7 @@ export class SessionBridge {
 				runtimeEnvironmentOverride: context.runtimeEnvironmentOverride,
 				resourceLoader,
 				authStorage: this._authStorage ?? undefined,
-				excludeTools: context.isWsl ? [...SHELL_BACKGROUND_TOOLS] : undefined,
+				excludeTools: undefined,
 			});
 			session = result.session;
 			this._applyEnabledModelScope(session);
@@ -2697,26 +2680,8 @@ export class SessionBridge {
 	 * are aggregated; live terminal tasks keep reporting through the runner.
 	 * Both write the same generation-bound accumulator.
 	 */
-	private _rebuildAuxiliaryUsageFromHistory(session: AgentSession): void {
-		const accumulator = this._generation?.auxiliaryUsage;
-		if (!accumulator) {
-			return;
-		}
-		for (const message of session.messages) {
-			if (message.role !== "toolResult") {
-				continue;
-			}
-			const toolMessage = message as ToolResultMessage;
-			if (toolMessage.toolName !== SUBAGENT_TOOL_NAME || !isSubagentDetails(toolMessage.details)) {
-				continue;
-			}
-			const usage = aggregateSubagentUsage(toolMessage.details);
-			accumulator.input += usage.input;
-			accumulator.output += usage.output;
-			accumulator.cacheRead += usage.cacheRead;
-			accumulator.cacheWrite += usage.cacheWrite;
-			accumulator.cost += usage.cost;
-		}
+	private _rebuildAuxiliaryUsageFromHistory(_session: AgentSession): void {
+		// Lite build: no subagent usage to rebuild.
 	}
 
 	private async _closeCurrentSession(

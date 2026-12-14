@@ -100,7 +100,6 @@ export async function startPixBackend(): Promise<PixBackend> {
       role: "single",
       productEventCollector: productEventCollector ?? undefined,
       // No agent-task / workflow / computer-use services in the lite host.
-      workflowCacheDir: join(getAgentDir(), "workflow-cache"),
     });
   } catch (err) {
     console.error("[main] Single SessionBridge FAILED:", err);
