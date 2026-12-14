@@ -422,46 +422,6 @@ export interface PiSettings {
   [key: string]: unknown;
 }
 
-// ============================================================================
-// Team (Roundtable) Types
-// ============================================================================
-//
-// 圆桌（Discuss）的跨进程类型与常量的唯一来源是 team-types.ts；本文件对 Team 段只
-// 做 re-export，避免双份定义（dev plan §3.1 / §4.12）。main / preload / renderer
-// 仍可沿用 `from "../shared/types"` 这一条导入路径。
-//
-// 非类型的圆桌常量（USER_SEAT_ID、ROUNDTABLE_TIER_SEATS、DEFAULT_ROUNDTABLE_TIER、
-// MIN_SEATS、MAX_SEATS、PERSPECTIVE_TEMPLATES、timelineTypeFromUtterance）不在
-// type-only re-export 之列，直接从 `shared/team-types.js` 导入。
-
-export type {
-  AttentionItem,
-  DeliverableVersion,
-  DeliveryState,
-  ExitRequest,
-  InboxEntry,
-  InterruptLevel,
-  KnowledgeCard,
-  OpenItem,
-  PackedContext,
-  PersistedRoundtable,
-  RoundtableLifecycle,
-  RoundtableMetricsSnapshot,
-  RoundtableSettings,
-  RoundtableState,
-  RoundtableTier,
-  SeatConfig,
-  SeatInfo,
-  SeatRuntimeStatus,
-  TeamCommand,
-  TeamEvent,
-  TimelineItem,
-  TimelineItemType,
-  ToolAuthTier,
-  UtteranceKind,
-  WriteLease,
-} from "./team-types.js";
-
 /** A permission request from a worker agent. */
 export interface PermissionRequest {
   id: string;
@@ -530,52 +490,6 @@ export type {
   PlanVerificationStatus,
 } from "@earendil-works/pix-runtime/shared/plan-types";
 
-// AgentTask plain-data types are canonically defined in agent-task-types.ts
-// (leaf module, guards included). Re-exported here so preload/renderer keep the
-// single `from "../shared/types"` import path used across the codebase.
-export type {
-  AgentTaskActivity,
-  AgentTaskDiagnosticExport,
-  AgentTaskExecutionMode,
-  AgentTaskFailureReason,
-  AgentTaskInfo,
-  AgentTaskInputRequest,
-  AgentTaskListSnapshot,
-  AgentTaskLogEvent,
-  AgentTaskLogSnapshot,
-  AgentTaskPresentation,
-  AgentTaskRecoveryIssue,
-  AgentTaskRecoveryIssueCode,
-  AgentTaskStatus,
-  AgentTaskStorageStatus,
-  AgentTaskTranscriptPage,
-  AgentTaskUsage,
-  ResumeDecision,
-} from "@earendil-works/pix-runtime/shared/agent-task-types";
-
-// Workflow plain-data types are canonically defined in workflow-types.ts
-// (leaf module, guards included). Re-exported here so preload/renderer keep
-// the single `from "../shared/types"` import path used across the codebase.
-export type {
-  WorkflowCommand,
-  WorkflowEvent,
-  WorkflowViewState,
-} from "@earendil-works/pix-runtime/shared/workflow-types";
-
-// Git panel plain-data types are canonically defined in git-types.ts (leaf
-// module, structural guard included). Re-exported here so preload/renderer
-// keep the single `from "../shared/types"` import path used across the
-// codebase. The leaf exports a runtime value (isProjectLocationLike), so the
-// types and the value are re-exported separately.
-export type {
-  GitChangedFile,
-  GitErrorCode,
-  GitUpstreamInfo,
-  GitWorkdirCounts,
-  GitWorkdirSnapshot,
-} from "./git-types.js";
-export { isProjectLocationLike } from "./git-types.js";
-
 // Side-question (BTW) plain-data types are canonically defined in
 // btw-types.ts (leaf module). Re-exported here so preload/renderer keep the
 // single `from "../shared/types"` import path used across the codebase. The
@@ -590,21 +504,6 @@ export { BTW_MAX_QUESTION_LENGTH, btwValidateQuestion } from "./btw-types.js";
 export type {
   AgentMessage,
   AgentSessionEvent,
-  AgentTaskCommand,
-  AgentTaskCommandDataMapV141,
-  AgentTaskCommandDataMapV142,
-  AgentTaskCommandDataMapV15,
-  AgentTaskCommandDataV141,
-  AgentTaskCommandDataV142,
-  AgentTaskCommandDataV15,
-  AgentTaskCommandV141,
-  AgentTaskCommandV142,
-  AgentTaskCommandV15,
-  AgentTaskEvent,
-  AgentTaskEventV141,
-  AgentTaskEventV142,
-  AgentTaskEventV15,
-  AgentTaskRecoveryCommandV142,
   ApiErrorCategory,
   ClipboardImage,
   DiffSummary,
@@ -620,3 +519,5 @@ export type {
   ThreadGoalStatus,
   TurnDiffSummary,
 } from "@earendil-works/pix-runtime/shared/types";
+
+export { isProjectLocationLike } from "./project-location.js";

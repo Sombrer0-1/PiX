@@ -86,3 +86,8 @@ export type {
   ExecutionEnvironmentInfo,
   ThinkingLevel,
 } from "@earendil-works/pix-runtime/shared/project-location";
+
+
+export function isProjectLocationLike(value: unknown): boolean {
+  return !!value && typeof value === "object" && typeof (value as { physicalPath?: unknown }).physicalPath === "string";
+}

@@ -14,6 +14,7 @@ import { SettingsStore } from "./settings-store.js";
 import { ProductEventCollector } from "./product-event-collector.js";
 import { createBroadcastWindow, getAppVersion, ipcMain, type BroadcastWindow } from "./host.js";
 import { startHttpTransport, type HttpTransport } from "./http-server.js";
+import { createMockProviderHandle } from "./mock-provider.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -23,6 +24,7 @@ let singleSessionBridge: SessionBridge | null = null;
 let settingsStore: SettingsStore;
 let productEventCollector: ProductEventCollector | null = null;
 let httpTransport: HttpTransport | null = null;
+let mockProvider = createMockProviderHandle();
 let started = false;
 
 export interface PixBackend {
@@ -99,7 +101,10 @@ export async function startPixBackend(): Promise<PixBackend> {
     singleSessionBridge = new SessionBridge({
       role: "single",
       productEventCollector: productEventCollector ?? undefined,
-      // No agent-task / workflow / computer-use services in the lite host.
+      mockExtensionFactory: mockProvider.extensionFactory ?? undefined,
+      mockModel: mockProvider.enabled
+        ? { provider: "pix-mock", modelId: "local-echo" }
+        : undefined,
     });
   } catch (err) {
     console.error("[main] Single SessionBridge FAILED:", err);

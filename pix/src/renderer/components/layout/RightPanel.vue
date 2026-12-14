@@ -14,19 +14,8 @@ import type { McpServerInfo } from "../../../shared/types";
 const rpc = useWorkspaceRpc();
 const projectStore = useProjectStore();
 const todoStore = useTodoStore();
+const teamStore = { pendingProtocolCount: 0, teamMode: false };
 
-// ---- Agent tasks ----
-/** WSL 项目隐藏 Shell 后台任务卡片；AgentTask 入口保留（1.4.1 §5.4）。 */
-const isWsl = computed(() => rpc.executionEnvironment.value?.kind === "wsl");
-/** team 模式下 agent-task 挂在 host 运行时会话上，来源名取团队会话列表。 */
-const agentTaskSessionNames = computed(() => {
-  const names: Record<string, string> = {};
-  const sessions = false ? projectStore.teamSessions : projectStore.sessions;
-  for (const session of sessions) {
-    if (session.name) names[session.id] = session.name;
-  }
-  return names;
-});
 
 // Compaction state
 const isCompacting = computed(() => rpc.sessionState.value?.isCompacting ?? false);
@@ -193,20 +182,11 @@ watch(() => false, () => {
   <div class="right-panel">
     <div class="context-header">上下文</div>
     <div class="context-cards">
-    <div v-if="false && teamStore.pendingProtocolCount > 0" class="info-card protocol-hint-card" data-test="team-protocol-hint">
-      <div class="card-title">协议与权限</div>
-      <div class="protocol-hint-text">圆桌中有 {{ teamStore.pendingProtocolCount }} 条待处理请求。</div>
-    </div>
-
-    <!-- Git workdir card (project-level status; replaces the former session
-         info cards in both solo and team modes). -->
-    
-    <!-- 任务清单卡（R3）：模型经 todo_write 写入、只读展示；空清单隐藏，
-         完成收尾后保留"全部完成"摘要行直到下一次写入。卡片自订阅。 -->
-    <TodoCard v-if="todoStore.hasVisibleContent && !false" />
+    <!-- 任务清单卡：模型经 todo_write 写入、只读展示；空清单隐藏。 -->
+    <TodoCard v-if="todoStore.hasVisibleContent" />
 
     <!-- Goal card (normal mode only) -->
-    <div v-if="goal && !false" class="info-card">
+    <div v-if="goal" class="info-card">
       <div class="card-title">目标</div>
       <div class="goal-objective" :title="goal.objective">{{ goal.objective }}</div>
       <div class="info-rows compact">
@@ -231,8 +211,7 @@ watch(() => false, () => {
     <div class="info-card">
       <div class="card-title-row">
         <span class="card-title">Token 用量</span>
-        <span v-if="false" class="card-scope-note">圆桌合计</span>
-        <span v-else-if="acpEnabled" class="acp-badge" data-test="acp-badge" title="主动压缩已启用">ACP</span>
+        <span v-if="acpEnabled" class="acp-badge" data-test="acp-badge" title="主动压缩已启用">ACP</span>
         <button
           v-else
           class="card-action-btn compact-btn"

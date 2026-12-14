@@ -8,13 +8,8 @@
 
 import type {
   AgentSessionEvent,
-  AgentTaskCommandDataV15,
-  AgentTaskCommandV15,
-  AgentTaskEvent,
-  AgentTaskInputRequest,
   BtwAskResult,
   ExecutionEnvironmentInfo,
-  GitWorkdirSnapshot,
   GuiSettings,
   McpConfigInfo,
   McpResourceContent,
@@ -34,12 +29,8 @@ import type {
   SessionInfo,
   TeamCommand,
   TeamEvent,
-  WorkflowCommand,
-  WorkflowEvent,
-  WorkflowViewState,
   WslDistroListResult,
 } from "../shared/types.js";
-import type { ComputerUseCommand, ComputerUseEvent, ComputerUseSnapshot } from "../shared/computer-use-types.js";
 import type { TodoCommand, TodoEvent, TodoSnapshot } from "@earendil-works/pix-runtime/shared/todo-types";
 
 export interface PixApi {
@@ -154,17 +145,8 @@ export interface PixApi {
   onTodoEvent: (callback: (event: TodoEvent) => void) => () => void;
 
   // Workflow commands (PiX 1.4.3)
-  sendWorkflowCommand: (command: WorkflowCommand) => Promise<PixCommandResult<WorkflowViewState[]>>;
-  onWorkflowEvent: (callback: (event: WorkflowEvent) => void) => () => void;
 
   // Agent task commands (PiX 1.4.1 + 1.4.2 R2/R3 + 1.5 V15; the data shape is
-  // narrowed per command type - get_all returns the AgentTaskListSnapshot since
-  // R2, recovery commands arrive with R3, the task-center transcript/log
-  // commands arrive with the V15 union)
-  sendAgentTaskCommand<C extends AgentTaskCommandV15>(command: C): Promise<PixCommandResult<AgentTaskCommandDataV15<C>>>;
-  onAgentTaskEvent: (callback: (event: AgentTaskEvent) => void) => () => void;
-  onAgentTaskInputRequest: (callback: (request: AgentTaskInputRequest) => void) => () => void;
-  getPendingAgentTaskInputRequests: () => Promise<AgentTaskInputRequest[]>;
   sendTeamLeaderCommandAsync: (command: RpcCommand) => Promise<{ success: boolean; error?: string }>;
   onTeamEvent: (callback: (event: TeamEvent) => void) => () => void;
 
@@ -181,10 +163,7 @@ export interface PixApi {
   btwCancel: () => void; // invoke("btw-cancel"), fire-and-forget
 
   // Git workdir panel (PiX 1.5.0)
-  gitGetStatus: (location: ProjectLocation) => Promise<GitWorkdirSnapshot>;
   gitOpenFolder: (location: ProjectLocation) => Promise<{ success: boolean; error?: string }>;
 
   // Computer use commands (PiX 1.5.0)
-  sendComputerUseCommand: (command: ComputerUseCommand) => Promise<PixCommandResult<ComputerUseSnapshot>>;
-  onComputerUseEvent: (callback: (event: ComputerUseEvent) => void) => () => void;
 }

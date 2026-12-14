@@ -28,8 +28,9 @@ import PlanCard from "../plan/PlanCard.vue";
 import { usePlanStore } from "../../stores/plan-store";
 import { useTodoStore } from "../../stores/todo-store";
 import { btwValidateQuestion } from "@shared/types.js";
-import type { AgentTaskInfo, PlanStatus } from "@shared/types.js";
-import type { DeliverableVersion } from "@shared/team-types.js";
+import type { PlanStatus } from "@shared/types.js";
+type AgentTaskInfo = { parentSessionId?: string };
+type DeliverableVersion = { status: string };
 import type { RequestUserInputRequest, RequestUserInputQuestion, RpcSlashCommand } from "@/types/rpc";
 import { thinkingLevelLabel } from "../../utils/thinking-labels";
 
@@ -46,9 +47,11 @@ const teamStore = {
   isLoading: false,
   isTeamActive: false,
   teamName: "",
+  lifecycle: "idle" as string,
   metrics: { totals: { cost: 0, utterances: 0 }, perSeat: {} } as any,
   roundtable: null as any,
-  async toggleTeamMode() { return false; },
+  deliverables: [] as DeliverableVersion[],
+  async toggleTeamMode(_project?: unknown) { return false; },
   async refresh() {},
   async stopRoundtable() {},
 };
@@ -61,20 +64,10 @@ const agentTaskStore = {
   openTaskCenter() {},
 };
 const workflowStore = { subscribeToEvents() {} };
-const computerUseStore = { globallyEnabled: false, sessionEnabled: false };
+const computerUseStore = { globallyEnabled: false, sessionEnabled: false, async refresh() {} };
 const planStore = usePlanStore();
 const todoStore = useTodoStore();
 
-/** sessionId -> 会话名（任务中心行/详情来源展示）。team 模式下任务挂在 host
- *  运行时会话上，所以取团队会话列表；席位 session 与 agent-task 无关。 */
-const agentTaskSessionNames = computed(() => {
-  const names: Record<string, string> = {};
-  const sessions = teamStore.teamMode ? projectStore.teamSessions : projectStore.sessions;
-  for (const session of sessions) {
-    if (session.name) names[session.id] = session.name;
-  }
-  return names;
-});
 
 /** 任务 tab 之外的会话视图切换：关闭任务中心并切回对应会话语义。 */
 function switchSessionView(mode: ViewMode): void {
@@ -264,7 +257,6 @@ const showAcpToggle = computed(() => isEmptySession.value && rpc.isConnected.val
 // 电脑操控：前台会话切换时拉取一次权威快照，
 // 让开关与活动条反映新会话（真相在主进程；此处只触发刷新，快照由 store 镜像）。
 watch(currentSessionId, () => {
-  void computerUseStore.refresh();
 });
 
 async function onAcpToggle(enabled: boolean | null): Promise<void> {
@@ -546,7 +538,6 @@ onMounted(async () => {
   // Workflow run mirror: same subscription-point reasoning - the panel is
   // v-if'ed on tool results, so subscribe next to the plan mirror; a remount
   // replaces the subscription and get_snapshot re-syncs after session switch.
-  workflowStore.subscribeToEvents();
   // Todo mirror: same reasoning, and load-bearing for the TodoCard - the card
   // is v-if'ed on hasVisibleContent (initially false), so a card-owned
   // subscription would never attach and the first todo_state would be missed

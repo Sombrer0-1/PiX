@@ -44,6 +44,7 @@ import {
 import type { PlanController, PlanTaskLinkHydration } from "@earendil-works/pix-runtime/plan/plan-controller.js";
 import type { TodoController } from "@earendil-works/pix-runtime/todo/todo-controller.js";
 import type { ProductEventCollector } from "./product-event-collector.js";
+import type { ExtensionFactory } from "@earendil-works/pi-coding-agent";
 type TeamManager = { hasActiveTeam(): boolean; pause(): Promise<void> };
 import {
 	createProjectExecutionContext,
@@ -123,6 +124,9 @@ export interface SessionBridgeOptions {
 	agentTaskService?: unknown;
 	workflowCacheDir?: string;
 	computerUseService?: unknown;
+	/** Optional mock provider extension (PIX_MOCK / empty auth). */
+	mockExtensionFactory?: ExtensionFactory;
+	mockModel?: { provider: string; modelId: string };
 }
 
 const TAKE_HER_EYES_TIMEOUT_MS = 45_000;
@@ -532,6 +536,8 @@ export class SessionBridge {
 	/** App-level agent task service (1.4.1); owned by index.ts, borrowed. */
 	private readonly _agentTaskService: unknown;
 	private readonly _workflowCacheDir: string | undefined;
+	private readonly _mockExtensionFactory: ExtensionFactory | undefined;
+	private readonly _mockModel: { provider: string; modelId: string } | undefined;
 	/** App-level computer-use service (PiX 1.5.0); owned by index.ts, solo bridge only. */
 	private _computerUseService: unknown;
 	/** First activate in this process is app_restart; later session switches are session_reopen. */
@@ -612,6 +618,8 @@ export class SessionBridge {
 		this._productEventCollector = options.productEventCollector;
 		this._agentTaskService = options.agentTaskService;
 		this._workflowCacheDir = options.workflowCacheDir;
+		this._mockExtensionFactory = options.mockExtensionFactory;
+		this._mockModel = options.mockModel;
 		// Computer use is solo-only: the team-leader bridge ignores the
 		// injection; subagent / workflow / AgentTask sessions never mount the tools.
 		this._computerUseService = this._role === "single" ? options.computerUseService : undefined;
@@ -2556,15 +2564,25 @@ export class SessionBridge {
 					},
 					recordProductEvent: (event) => this._productEventCollector?.record(event as never),
 					hostTools: () => {
-						// Computer-use removed in lite build.
 						computerUse = null;
-						return {};
+						return {
+							extensionFactories: this._mockExtensionFactory ? [this._mockExtensionFactory] : [],
+						};
 					},
 				});
 				this._generation = { ...solo, genId, agentDir, auxiliaryUsage, computerUse };
 				this._authStorage = solo.authStorage;
 				this._mcpAdapter = solo.mcpAdapter;
 				this._applyEnabledModelScope(solo.session);
+				if (this._mockModel) {
+					const model = solo.session.modelRegistry.find(this._mockModel.provider, this._mockModel.modelId);
+					if (model) {
+						await solo.session.setModel(model);
+						console.log("[SessionBridge] mock model selected:", this._mockModel.provider + "/" + this._mockModel.modelId);
+					} else {
+						console.warn("[SessionBridge] mock model not found in registry:", this._mockModel);
+					}
+				}
 				try {
 					const toolNames = solo.session.getActiveToolNames();
 					console.log("[SessionBridge] active tools:", JSON.stringify(toolNames));

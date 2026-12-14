@@ -32,8 +32,6 @@ import type {
   ThinkingLevel,
   WslSettings,
 } from "../shared/types.js";
-import { parseAgentTaskMaxConcurrent } from "@earendil-works/pix-runtime/shared/agent-task-types";
-import { sanitizeComputerUseSettings } from "../shared/computer-use-types.js";
 import { registerBtwIpcHandlers } from "./ipc-btw-adapters.js";
 import {
   registerPlanIpcHandlers,
@@ -64,8 +62,6 @@ const SETTING_KEYS = new Set([
   "planModel",
   "planThinkingLevel",
   "enableProductAnalytics",
-  "autoBackgroundMs",
-  "agentTaskMaxConcurrent",
   "defaultAcp",
   "computerUse",
 ]);
@@ -247,32 +243,10 @@ function sanitizeSettings(settings: Record<string, unknown>): Partial<GuiSetting
       sanitized.autoBackgroundMs = value;
     }
   }
-  if (Object.hasOwn(settings, "agentTaskMaxConcurrent")) {
-    const value = settings.agentTaskMaxConcurrent;
-    if (value === undefined) {
-      sanitized.agentTaskMaxConcurrent = undefined;
-    } else {
-      const parsed = parseAgentTaskMaxConcurrent(value);
-      if (parsed !== undefined) {
-        sanitized.agentTaskMaxConcurrent = parsed;
-      }
-    }
-  }
   if (Object.hasOwn(settings, "defaultAcp")) {
     const value = settings.defaultAcp;
     if (value === undefined || typeof value === "boolean") {
       sanitized.defaultAcp = value;
-    }
-  }
-  // Explicit `computerUse: undefined` deletes the stored settings; an invalid
-  // value (no boolean `enabled` anchor) is ignored, mirroring takeHerEyes.
-  if (Object.hasOwn(settings, "computerUse")) {
-    const value = settings.computerUse;
-    if (value === undefined) {
-      sanitized.computerUse = undefined;
-    } else {
-      const cleaned = sanitizeComputerUseSettings(value);
-      if (cleaned) sanitized.computerUse = cleaned;
     }
   }
 

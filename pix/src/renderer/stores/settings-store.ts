@@ -7,7 +7,6 @@
 
 import { defineStore } from "pinia";
 import { ref, computed } from "vue";
-import { AGENT_TASK_DEFAULT_RUNNING_SLOTS, DEFAULT_AUTO_BACKGROUND_MS } from "@earendil-works/pix-runtime/shared/agent-task-types";
 import type { GuiSettings, WslDistroInfo, WslSettings } from "@/types/session";
 import type { PixApi } from "../../main/preload";
 import { DESKTOP_API_UNAVAILABLE, mapDesktopApiError, sanitizeUserDiagnostic } from "../utils/desktop-api";
@@ -133,9 +132,9 @@ export const useSettingsStore = defineStore("settings", () => {
     enableProductAnalytics: computed<boolean>(() => settings.value.enableProductAnalytics ?? false),
     // 1.4.1: auto-background threshold for foreground agent tasks;
     // 0 = off (default), absent = consumer default (0).
-    autoBackgroundMs: computed<number>(() => settings.value.autoBackgroundMs ?? DEFAULT_AUTO_BACKGROUND_MS),
+    autoBackgroundMs: computed<number>(() => settings.value.autoBackgroundMs ?? 0),
     agentTaskMaxConcurrent: computed<number>(
-      () => settings.value.agentTaskMaxConcurrent ?? AGENT_TASK_DEFAULT_RUNNING_SLOTS,
+      () => settings.value.agentTaskMaxConcurrent ?? 2,
     ),
     // ACP: only seeds brand-new empty sessions; absent / undefined = false.
     defaultAcp: computed<boolean>(() => settings.value.defaultAcp === true),
