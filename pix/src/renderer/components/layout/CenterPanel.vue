@@ -591,19 +591,11 @@ async function handleFork(entryId: string, label?: string): Promise<void> {
       }
     });
     await rpc.refreshState();
-    if (mode) {
-      await projectStore.listTeamLeaderSessions();
-      projectStore.syncCurrentTeamSession(
-        rpc.sessionState.value?.sessionFile,
-        rpc.sessionState.value?.sessionId,
-      );
-    } else {
-      await projectStore.listSessions();
-      projectStore.syncCurrentSession(
-        rpc.sessionState.value?.sessionFile,
-        rpc.sessionState.value?.sessionId
-      );
-    }
+    await projectStore.listSessions();
+    projectStore.syncCurrentSession(
+      rpc.sessionState.value?.sessionFile,
+      rpc.sessionState.value?.sessionId,
+    );
   } catch (err) {
     console.error("[CenterPanel] Fork failed:", err);
   }
@@ -955,7 +947,6 @@ function autoResize(): void {
 }
 
 // New-session onboarding (solo composer only — the team surface has its own
-// composer and its own empty state inside the roundtable).
 const onboardingHints = [
   { icon: "mdi-code-braces", label: "开发功能", prompt: "实现一个范围明确的功能，并通过测试进行验证。" },
   { icon: "mdi-bug-outline", label: "修复问题", prompt: "查明这个问题的原因，完成修复并说明改动。" },

@@ -11,7 +11,7 @@ export function mapDesktopApiError(err: unknown, fallback = DESKTOP_API_UNAVAILA
   if (!msg.trim()) return fallback;
   if (/pixApi/i.test(msg)) return fallback;
   if (/Cannot read propert(?:y|ies) of undefined/i.test(msg)) return fallback;
-  if (/is not (?:a function|defined)/i.test(msg) && /pixApi|resolveProjectLocation|selectProject|listWslDistros/i.test(msg)) {
+  if (/is not (?:a function|defined)/i.test(msg) && /pixApi|resolveProjectLocation|selectProject/i.test(msg)) {
     return fallback;
   }
   return msg;

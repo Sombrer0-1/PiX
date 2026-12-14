@@ -1,4 +1,3 @@
-import { createHash } from "crypto";
 import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeFileSync } from "fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "path";
 import { lockSync } from "proper-lockfile";
@@ -22,20 +21,16 @@ import {
 	type RequestUserInputResponse,
 	type SessionShutdownEvent,
 	type SessionStartEvent,
-	type SessionEntry,
 	type ToolDefinition,
-	createAgentSession,
 	SessionManager,
 	SettingsManager,
 	AuthStorage,
-	DefaultResourceLoader,
 	ModelRegistry,
 	getAgentDir,
 } from "@earendil-works/pi-coding-agent";
 import { btwValidateQuestion, type BtwAskResult } from "../shared/types.js";
 import { createSideQuestionCoordinator, type SideQuestionCoordinator } from "./btw/side-question.js";
 import {
-	createSoloExtensionFactories,
 	createSoloSession,
 	McpAdapter,
 	setSessionAcp,
@@ -112,16 +107,9 @@ type PiSettingApplyResult = {
 	reapplyModelScope?: boolean;
 };
 
-export type SessionBridgeRole = "single" | "team-leader";
-
 export interface SessionBridgeOptions {
-	role?: SessionBridgeRole;
 	/** App-level anonymous product-event collector (1.4.0); injected by index.ts. */
 	productEventCollector?: ProductEventCollector;
-	/** Lite build: agent-task / workflow services removed. */
-	agentTaskService?: unknown;
-	workflowCacheDir?: string;
-	computerUseService?: unknown;
 	/** Optional mock provider extension (PIX_MOCK / empty auth). */
 	mockExtensionFactory?: ExtensionFactory;
 	mockModel?: { provider: string; modelId: string };
@@ -211,7 +199,6 @@ interface RuntimeGeneration extends SoloSession {
 	readonly genId: number;
 	readonly agentDir: string;
 	readonly auxiliaryUsage: AuxiliaryUsageTotals;
-	readonly computerUse: { onBackgrounded?: () => void; onForegrounded?: () => void; dispose?: () => Promise<void> } | null;
 }
 
 function globPatternToRegExp(pattern: string): RegExp {
@@ -529,15 +516,9 @@ function readParentAcp(parentSession: string | undefined): boolean | undefined {
 }
 
 export class SessionBridge {
-	private readonly _role: SessionBridgeRole;
 	private _productEventCollector: ProductEventCollector | undefined;
-	/** App-level agent task service (1.4.1); owned by index.ts, borrowed. */
-	private readonly _agentTaskService: unknown;
-	private readonly _workflowCacheDir: string | undefined;
 	private readonly _mockExtensionFactory: ExtensionFactory | undefined;
 	private readonly _mockModel: { provider: string; modelId: string } | undefined;
-	/** App-level computer-use service (PiX 1.5.0); owned by index.ts, solo bridge only. */
-	private _computerUseService: unknown;
 	/** First activate in this process is app_restart; later session switches are session_reopen. */
 	private _planTaskLinkHydration: PlanTaskLinkHydration = "app_restart";
 	private _session: AgentSession | null = null;
@@ -610,16 +591,9 @@ export class SessionBridge {
 	private _sessionsStateListeners: Array<(payload: SessionsStatePayload) => void> = [];
 
 	constructor(options: SessionBridgeOptions = {}) {
-		this._role = options.role ?? "single";
 		this._productEventCollector = options.productEventCollector;
-		this._agentTaskService = options.agentTaskService;
-		this._workflowCacheDir = options.workflowCacheDir;
 		this._mockExtensionFactory = options.mockExtensionFactory;
 		this._mockModel = options.mockModel;
-		// Computer use is solo-only: the team-leader bridge ignores the
-		// injection; subagent / workflow / AgentTask sessions never mount the tools.
-		this._computerUseService = this._role === "single" ? options.computerUseService : undefined;
-		// computer-use removed
 	}
 
 	async start(location: ProjectLocation | string, guiSettings?: GuiSettings): Promise<void> {
@@ -646,9 +620,6 @@ export class SessionBridge {
 		this._guiSettings = guiSettings;
 
 		try {
-			if (this._role === "team-leader") {
-				this._authStorage = AuthStorage.create(join(getAgentDir(), "auth.json"));
-			}
 			const settingsManager = this._createSettingsManager(this._physicalCwd);
 			const sessionDir = this._getSessionDir(this._physicalCwd, settingsManager.getSessionDir());
 			this._sessionManager = SessionManager.continueRecent(this._physicalCwd, sessionDir);
@@ -712,33 +683,14 @@ export class SessionBridge {
 		this._appShuttingDown = true;
 	}
 
-	/** Solo Plan controller of the current generation (null for team-leader). */
+	/** Solo Plan controller of the current generation. */
 	getPlanController(): PlanController | null {
 		return this._generation?.planController ?? null;
 	}
 
-	/** Lite build: workflow removed. */
-	getWorkflowRecorder(): null {
-		return null;
-	}
-
-	/** Lite build: workflow removed. */
-	getWorkflowEngine(): null {
-		return null;
-	}
-
-	/** Solo todo controller of the current generation (null for team-leader); ipc-handlers resync against this instance. */
+	/** Solo todo controller of the current generation; ipc-handlers resync against this instance. */
 	getTodoController(): TodoController | null {
 		return this._generation?.todoController ?? null;
-	}
-
-	/**
-	 * Parent-session entry stream for the workflow recorder's restore fallback
-	 * (plan §4.9): injected into subscribeWorkflowEventForwarding by
-	 * ipc-handlers, which cannot reach the session manager itself.
-	 */
-	getSessionWorkflowEntries(): SessionEntry[] {
-		return this._sessionManager?.getEntries() ?? [];
 	}
 
 	/** Get the current working directory (empty if no session started). */
@@ -847,15 +799,7 @@ export class SessionBridge {
 	}
 
 	async abort(): Promise<void> {
-		const session = this._getSession();
-		if (this._role === "team-leader") {
-			// A user abort in team mode maps to pausing the roundtable: the host
-			// session is not a discussion participant and never drives the seats.
-			// Team abort is a runtime boundary: queued Leader steering/follow-up
-			// messages belong to the invalidated epoch and must not run on resume.
-			session.clearQueue();
-		}
-		await session.abort();
+		await this._getSession().abort();
 	}
 
 	/** Manually retry the last failed turn (user-initiated, bypasses auto-retry setting). */
@@ -919,7 +863,7 @@ export class SessionBridge {
 		const resolvedTarget = resolve(sessionPath);
 		// Stage B D2.9: switching to the current path is a no-op under the
 		// parallel model (the old abort+reopen collapsed the running turn).
-		if (this._role === "single" && this._session?.sessionFile && resolve(this._session.sessionFile) === resolvedTarget) {
+		if (this._session?.sessionFile && resolve(this._session.sessionFile) === resolvedTarget) {
 			return { cancelled: false };
 		}
 		const previousSessionFile = this._session?.sessionFile;
@@ -2486,10 +2430,8 @@ export class SessionBridge {
 			value === "xhigh";
 	}
 
-	private _getSessionDir(cwd: string, defaultSessionDir: string | undefined): string | undefined {
-		if (this._role === "single") return defaultSessionDir;
-		const cwdHash = createHash("sha1").update(cwd).digest("hex");
-		return join(getAgentDir(), "team-leader-sessions", cwdHash);
+	private _getSessionDir(_cwd: string, defaultSessionDir: string | undefined): string | undefined {
+		return defaultSessionDir;
 	}
 
 	private _assertSessionPathInNamespace(sessionPath: string, sessionDir: string): void {
@@ -2520,10 +2462,9 @@ export class SessionBridge {
 		const requestUserInput = (request: RequestUserInputRequest, signal?: AbortSignal) =>
 			this._requestUserInputForGeneration(userInputState, request, signal);
 		const sessionOptions = { cwd, agentDir, sessionManager, settingsManager, sessionStartEvent, requestUserInput };
-		let computerUse: { onBackgrounded?: () => void; onForegrounded?: () => void; dispose?: () => Promise<void> } | null = null;
 		let session: AgentSession | undefined;
 		try {
-			if (this._role === "single") {
+			{
 				const auxiliaryUsage = createEmptyAuxiliaryUsage();
 				const solo = await createSoloSession({
 					context,
@@ -2556,14 +2497,11 @@ export class SessionBridge {
 						auxiliaryUsage.cost += usage.cost;
 					},
 					recordProductEvent: (event) => this._productEventCollector?.record(event as never),
-					hostTools: () => {
-						computerUse = null;
-						return {
-							extensionFactories: this._mockExtensionFactory ? [this._mockExtensionFactory] : [],
-						};
-					},
+					hostTools: () => ({
+						extensionFactories: this._mockExtensionFactory ? [this._mockExtensionFactory] : [],
+					}),
 				});
-				this._generation = { ...solo, genId, agentDir, auxiliaryUsage, computerUse };
+				this._generation = { ...solo, genId, agentDir, auxiliaryUsage };
 				this._authStorage = solo.authStorage;
 				this._mcpAdapter = solo.mcpAdapter;
 				this._applyEnabledModelScope(solo.session);
@@ -2584,31 +2522,8 @@ export class SessionBridge {
 				}
 				return solo;
 			}
-
-			// The Team leader session supplies project services to the roundtable.
-			const mcpAdapter = new McpAdapter({ allowStdio: true });
-			this._mcpAdapter = mcpAdapter;
-			const resourceLoader = new DefaultResourceLoader({
-				cwd,
-				agentDir,
-				settingsManager,
-				extensionFactories: createSoloExtensionFactories(mcpAdapter, () => sessionManager),
-			});
-			await resourceLoader.reload();
-			const result = await createAgentSession({
-				...sessionOptions,
-				runtimeCwd: context.logicalCwd,
-				executionBackend: context.executionBackend,
-				runtimeEnvironmentOverride: context.runtimeEnvironmentOverride,
-				resourceLoader,
-				authStorage: this._authStorage ?? undefined,
-				excludeTools: undefined,
-			});
-			session = result.session;
-			this._applyEnabledModelScope(session);
-			return result;
 		} catch (error) {
-			if (!this._generation) await this._disposeComputerUseController(computerUse);
+
 			await this._disposeCandidateRuntime(session);
 			throw error;
 		}
@@ -2627,7 +2542,7 @@ export class SessionBridge {
 				appShuttingDown: this._appShuttingDown,
 				markInputClosing: () => this._markUserInputStateClosing(userInput),
 				closeInput: () => this._settleClosedUserInputState(userInput),
-				disposeHostTools: () => this._disposeComputerUseController(generation.computerUse),
+				disposeHostTools: async () => {},
 			}).catch((error: unknown) => console.error("[SessionBridge] Error closing candidate session:", error));
 			return;
 		}
@@ -2640,11 +2555,6 @@ export class SessionBridge {
 		}
 	}
 
-	private async _disposeComputerUseController(
-		_controller: { dispose?: () => Promise<void> } | null | undefined,
-	): Promise<void> {
-		// no-op: computer-use removed
-	}
 
 	private async _activateSession(session: AgentSession): Promise<void> {
 		this._session = session;
@@ -2757,7 +2667,7 @@ export class SessionBridge {
 					markInputClosing: () => this._markUserInputStateClosing(userInput),
 					closeInput: () => this._settleClosedUserInputState(userInput),
 					onBeforeParentClose: teardownActiveFields,
-					disposeHostTools: () => this._disposeComputerUseController(generation.computerUse),
+					disposeHostTools: async () => {},
 				});
 			} catch (err) {
 				console.error("[SessionBridge] Error during Solo session close:", err);
@@ -2805,7 +2715,7 @@ export class SessionBridge {
 	 * has no persisted file to re-attach by.
 	 */
 	private _detachActiveSessionIfBusy(): boolean {
-		if (this._role !== "single" || !this._isSessionBusy()) {
+		if (!this._isSessionBusy()) {
 			return false;
 		}
 		return this._detachActiveSession();
@@ -2884,9 +2794,6 @@ export class SessionBridge {
 			this._onBackgroundSessionEvent(record, event as AgentSessionEvent);
 		});
 		this._backgroundSessions.set(path, record);
-		// Computer use: the detached generation is no longer foreground -
-		// revoke grants, release the desktop lease and abort an in-flight act.
-		generation.computerUse?.onBackgrounded?.();
 		// D2.7: broadcast the new live set.
 		this._broadcastSessionsState();
 		// D2.8: cap enforcement is fire-and-forget so the switch is not blocked
@@ -2901,7 +2808,7 @@ export class SessionBridge {
 	 * calls _activateSession - its history rebuild would double-count a
 	 * generation that kept accumulating in the background, and
 	 * planController.restoreFromHistory is untested against a live controller.
-	 * Plan/workflow event forwarding is re-synced by ipc-handlers after the
+	 * Plan event forwarding is re-synced by ipc-handlers after the
 	 * switch command returns (existing resync hooks).
 	 */
 	private _attachBackgroundSession(record: BackgroundLiveSession): void {
@@ -2925,9 +2832,6 @@ export class SessionBridge {
 		this._auxiliaryUsage = record.generation.auxiliaryUsage;
 		this._eyeUsage = record.eyeUsage;
 		this._userInputState = record.userInput;
-		// Computer use: the re-attached generation is foreground again -
-		// re-read the session toggle entry and reconcile the active tool set.
-		record.generation.computerUse?.onForegrounded?.();
 		// D3.3: the suspended active request is re-sent once (the renderer has
 		// no card after the switch); queued items pump through the normal FIFO
 		// now that the state is active again.

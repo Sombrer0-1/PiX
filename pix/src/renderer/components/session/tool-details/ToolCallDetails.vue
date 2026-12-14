@@ -7,8 +7,7 @@
  * rich view (SDD §2.1 table, exact name first then substring) with built-in
  * oversize collapsing. isError wraps everything in a red error frame with an
  * 「执行失败」 label row; a null result shows an inline running spinner.
- * `agent` / `workflow` / `ralph` never reach here (SessionView routes them
- * to SubagentToolView / WorkflowRunPanel above). Purely presentational.
+ * Purely presentational dispatcher for expanded tool bodies.
  */
 import { computed } from "vue";
 import type { Component } from "vue";
@@ -53,10 +52,6 @@ const viewComponent = computed<Component>(() => {
       return SearchToolDetails;
     case "todo_write":
       return TodoToolDetails;
-    // Computer use: the two PiX-native tools.
-    case "computer_observe":
-    case "computer_act":
-      return null;
   }
   if (lower.includes("edit")) return EditToolDetails;
   if (lower.includes("write")) return WriteToolDetails;

@@ -18,19 +18,12 @@ const sessionName = computed(() => rpc.sessionState.value?.sessionName || "");
 const environmentLabel = computed(() => {
   const env = rpc.executionEnvironment.value;
   if (!env) return "";
-  if (env.kind === "wsl") return `WSL · ${env.distro}`;
-  return "Windows";
+  return "本地";
 });
 const environmentTooltip = computed(() => {
   const env = rpc.executionEnvironment.value;
   if (!env) return "";
-  if (env.kind === "wsl") {
-    const parts = [`WSL2 · ${env.distro}`, env.logicalCwd];
-    if (env.ready === false) parts.push("未就绪");
-    if (env.diagnostic) parts.push(env.diagnostic);
-    return parts.join("\n");
-  }
-  return `Windows · ${env.logicalCwd}`;
+  return `本地 · ${env.logicalCwd}`;
 });
 </script>
 

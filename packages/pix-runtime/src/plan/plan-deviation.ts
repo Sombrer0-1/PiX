@@ -99,7 +99,7 @@ export interface PlanValidationResult {
 }
 
 const STEP_EXECUTION_TARGETS: readonly PlanStepExecutionTarget[] = [
-  "parent", "subagent_foreground", "subagent_background",
+  "parent",
 ];
 const STEP_RISKS: readonly PlanStepRisk[] = ["low", "medium", "high"];
 const STEP_EFFORTS: readonly PlanStepEffort[] = ["small", "medium", "large"];
@@ -173,13 +173,6 @@ export async function validatePlanDraft(
       }
       if (!isOneOf(step.executionTarget, STEP_EXECUTION_TARGETS)) {
         fieldErrors.push({ path: `${prefix}.executionTarget`, message: `invalid executionTarget "${String(step.executionTarget)}".` });
-      } else if (step.executionTarget === "subagent_background" && context.release === "1.4.0") {
-        // 版本门禁：1.4.0 拒绝 subagent_background（字段级错误 + planning_failed）。
-        fieldErrors.push({
-          path: `${prefix}.executionTarget`,
-          message: "subagent_background steps are not available in 1.4.0; use parent or subagent_foreground.",
-        });
-      }
       if (!isOneOf(step.risk, STEP_RISKS)) {
         fieldErrors.push({ path: `${prefix}.risk`, message: `invalid risk "${String(step.risk)}".` });
       }

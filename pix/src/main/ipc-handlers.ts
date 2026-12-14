@@ -30,7 +30,6 @@ import type {
   ProjectLocationInput,
   RpcCommand,
   ThinkingLevel,
-  WslSettings,
 } from "../shared/types.js";
 import { registerBtwIpcHandlers } from "./ipc-btw-adapters.js";
 import {
@@ -63,8 +62,6 @@ const SETTING_KEYS = new Set([
   "enableProductAnalytics",
   "defaultAcp",
 ]);
-
-const AUTO_BACKGROUND_MS_VALUES = new Set<number>([0, 60_000, 120_000, 300_000]);
 
 const THINKING_LEVELS = new Set<ThinkingLevel>(["off", "minimal", "low", "medium", "high", "xhigh"]);
 
@@ -99,7 +96,7 @@ function isProjectEnvironment(value: unknown): value is ProjectLocation["environ
  * only; deeper validation (distro existence, directory probes) happens in
  * resolveProjectLocation / createProjectExecutionContext. physicalPath must be
  * non-empty because it is the sole hash/key input in the main process
- * (wsl_plan.md §4.8).
+ * .
  */
 function isProjectLocation(value: unknown): value is ProjectLocation {
   if (!value || typeof value !== "object") return false;
@@ -143,15 +140,6 @@ function sanitizeTakeHerEyes(value: unknown): GuiSettings["takeHerEyes"] | undef
   return result;
 }
 
-function sanitizeWslSettings(value: unknown): WslSettings | undefined {
-  if (!value || typeof value !== "object") return undefined;
-  const raw = value as Record<string, unknown>;
-  return {
-    enabled: raw.enabled === true,
-    distro: typeof raw.distro === "string" ? raw.distro : "",
-    defaultCwd: typeof raw.defaultCwd === "string" ? raw.defaultCwd : "/home",
-  };
-}
 
 function sanitizeSettings(settings: Record<string, unknown>): Partial<GuiSettings> {
   const sanitized: Partial<GuiSettings> = {};
@@ -201,15 +189,6 @@ function sanitizeSettings(settings: Record<string, unknown>): Partial<GuiSetting
       if (cleaned) sanitized.takeHerEyes = cleaned;
     }
   }
-  if (Object.hasOwn(settings, "wsl")) {
-    const value = settings.wsl;
-    if (value === undefined) {
-      sanitized.wsl = undefined;
-    } else {
-      const cleaned = sanitizeWslSettings(value);
-      if (cleaned) sanitized.wsl = cleaned;
-    }
-  }
   if (Object.hasOwn(settings, "planModel")) {
     const value = settings.planModel;
     if (value === undefined) {
@@ -231,14 +210,6 @@ function sanitizeSettings(settings: Record<string, unknown>): Partial<GuiSetting
     const value = settings.enableProductAnalytics;
     if (value === undefined || typeof value === "boolean") {
       sanitized.enableProductAnalytics = value;
-    }
-  }
-  if (Object.hasOwn(settings, "autoBackgroundMs")) {
-    const value = settings.autoBackgroundMs;
-    if (value === undefined) {
-      sanitized.autoBackgroundMs = undefined;
-    } else if (typeof value === "number" && AUTO_BACKGROUND_MS_VALUES.has(value)) {
-      sanitized.autoBackgroundMs = value;
     }
   }
   if (Object.hasOwn(settings, "defaultAcp")) {
@@ -364,7 +335,6 @@ export function registerIpcHandlers(
   // Session Lifecycle
   // =========================================================================
 
-  // Team / roundtable runtime removed in lite build.
   ipcMain.handle("start-pi", async (_event, location: unknown) => {
     if (!isProjectLocation(location)) {
       return { success: false, error: "Invalid project location." };
@@ -390,35 +360,9 @@ export function registerIpcHandlers(
     return { success: true };
   });
 
-  ipcMain.handle("start-team-runtime", async () => {
-    return { success: false, error: FEATURE_DISABLED };
-  });
-
-  ipcMain.handle("stop-team-runtime", async () => {
-    return { success: true };
-  });
-
-  ipcMain.handle("has-team-snapshot", async () => false);
-
-  ipcMain.handle("has-legacy-team-snapshot", async () => false);
-
-  ipcMain.handle("ack-legacy-team-snapshot", async () => {
-    return { success: true };
-  });
-
-  ipcMain.handle("get-workspace-mode", async () => "solo" as const);
-
-  ipcMain.handle("set-workspace-mode", async () => {
-    // Team mode removed; always solo.
-  });
-
   // =========================================================================
   // Project location, distro & execution environment
   // =========================================================================
-
-  ipcMain.handle("list-wsl-distros", async () => {
-    return { distros: [], diagnostic: "WSL 支持已从此精简版移除" };
-  });
 
   ipcMain.handle("resolve-project-location", async (_event, input: unknown) => {
     if (!isProjectLocationInput(input)) {
@@ -506,33 +450,12 @@ export function registerIpcHandlers(
   // Team Commands
   // =========================================================================
 
-  ipcMain.handle("team-command", async () => {
-    return { success: false, code: "feature_removed", error: FEATURE_DISABLED };
-  });
-
-  ipcMain.handle("team-leader-command", async () => {
-    return { success: false, error: FEATURE_DISABLED };
-  });
-
-  ipcMain.handle("team-leader-command-async", async () => {
-    return { success: false, error: FEATURE_DISABLED };
-  });
-
   // =========================================================================
   // Active user-input snapshot (remount catch-up)
   // =========================================================================
 
   ipcMain.handle("get-pending-user-input-request", () => {
     return singleSessionBridge.getActiveUserInputRequest();
-  });
-
-  ipcMain.handle("get-team-leader-pending-user-input-request", () => null);
-
-  // Stage B D7: initial pull of the background live-session state so a remount
-  // (or a renderer that missed earlier broadcasts) converges without waiting
-  // for the next state change.
-  ipcMain.handle("get-sessions-state", () => {
-    return singleSessionBridge.getSessionsState();
   });
 
   // =========================================================================
@@ -550,16 +473,6 @@ export function registerIpcHandlers(
       console.error("[ipc] Error listing sessions:", err);
       return [];
     }
-  });
-
-  ipcMain.handle("list-team-leader-sessions", async () => []);
-
-  // =========================================================================
-  // Settings
-  // =========================================================================
-
-  ipcMain.handle("get-settings", () => {
-    return settingsStore.getAll();
   });
 
   ipcMain.handle("set-settings", (_event, settings: unknown) => {
@@ -589,27 +502,8 @@ export function registerIpcHandlers(
     return singleSessionBridge.isRunning();
   });
 
-  ipcMain.handle("is-team-leader-running", () => false);
-
-  ipcMain.handle("get-background-tasks", () => {
-    return singleSessionBridge.getBackgroundTasks();
-  });
-
   ipcMain.handle("stop-background-task", (_event, taskId: string) => {
     return singleSessionBridge.stopBackgroundTask(taskId);
-  });
-
-  ipcMain.handle("get-team-leader-background-tasks", async () => []);
-
-  ipcMain.handle("stop-team-leader-background-task", async () => ({ found: false }));
-
-
-  // =========================================================================
-  // MCP Queries
-  // =========================================================================
-
-  ipcMain.handle("mcp-get-servers", () => {
-    return singleSessionBridge.mcpGetServers();
   });
 
   ipcMain.handle("mcp-get-config", () => {
@@ -622,25 +516,6 @@ export function registerIpcHandlers(
 
   ipcMain.handle("mcp-read-resource", async (_event, serverName: string | undefined, uri: string) => {
     return singleSessionBridge.mcpReadResource(serverName, uri);
-  });
-
-  ipcMain.handle("team-leader-mcp-get-servers", async () => []);
-
-  ipcMain.handle("team-leader-mcp-get-config", async () => ({ configPaths: [], errors: [] }));
-
-  ipcMain.handle("team-leader-mcp-list-resources", async () => []);
-
-  ipcMain.handle("team-leader-mcp-read-resource", async () => ({ server: "", contents: [] }));
-
-  // =========================================================================
-  // Auto Update (desktop updater removed with Electron)
-  // =========================================================================
-
-  ipcMain.handle("check-for-updates", async () => {
-    return {
-      success: false,
-      error: "Auto-update is unavailable without the desktop shell",
-    };
   });
 
   ipcMain.handle("download-update", async () => {
@@ -1015,48 +890,6 @@ export function teardownEventForwarding(): void {
   }
   eventForwardingSetup = false;
 }
-
-// ===========================================================================
-// Team Command Dispatch
-// ===========================================================================
-
-const VALID_TEAM_COMMAND_TYPES = new Set([
-  "create_roundtable",
-  "get_state",
-  "get_timeline",
-  "get_attention",
-  "get_open_items",
-  "get_deliverables",
-  "get_metrics",
-  "post_user_message",
-  "set_ordered_mode",
-  "pause",
-  "resume",
-  "stop",
-  "add_seat",
-  "remove_seat",
-  "update_seat_auth",
-  "wake_seat",
-  "mute_thread",
-  "request_wrap_up",
-  "revise_deliverable",
-  "stance_on_deliverable",
-  "export_markdown",
-  "build_handoff",
-  "get_inbox",
-  "ack_attention",
-  "respond_permission",
-  "respond_exit",
-  "set_settings",
-  "downgrade_models",
-  "list_presets",
-  "save_preset",
-  "delete_preset",
-]);
-
-
-
-
 
 export {
   executeTodoCommand,

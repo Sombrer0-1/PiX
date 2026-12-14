@@ -494,11 +494,6 @@ async function handleSessionClick(event: MouseEvent): Promise<void> {
 
         <div v-if="expandedWorkStatus.has(block.id) && block.tools.length > 0" class="ws-body">
           <template v-for="tool in block.tools" :key="tool.toolCallId">
-            <!-- The `agent` tool gets its own rich renderer; `workflow` / `ralph`
-                 get the workflow run panel (toolName-based so old-version
-                 results still mount it and fall back to store/args); all other
-                 tools keep the generic item below. -->
-            <!-- subagent/workflow rich views removed in lite build -->
             <div class="ws-tool-item" :class="{ error: tool.isError }">
               <button class="ws-tool-header" @click="toggleTool(block.id, tool.toolCallId)">
                 <span class="ws-tool-dot" :class="tool.isError ? 'err' : tool.result == null ? 'pending' : 'ok'"></span>

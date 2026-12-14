@@ -49,8 +49,8 @@ export type PlanStepStatus =
 // 1.4.2（R4）：task-linked step 异常退出水合为 "interrupted"，保留
 // waitingReason="agent_task"+waitingTaskGroupId；1.4.0/1.4.1 不含此状态
 
-export type PlanStepExecutionTarget = "parent" | "subagent_foreground" | "subagent_background";
-// 1.4.0: submitPlan 校验拒绝 subagent_background（字段级错误+planning_failed）；1.4.1 起放行
+export type PlanStepExecutionTarget = "parent";
+// lite: only parent execution is accepted
 export type PlanStepRisk = "low" | "medium" | "high";
 export type PlanStepEffort = "small" | "medium" | "large";
 export type PlanStepWaitingReason = "user_input" | "agent_task" | "";
@@ -213,7 +213,7 @@ const PLAN_STEP_STATUSES = [
   "pending", "running", "waiting_input", "completed",
   "failed", "skipped", "cancelled", "interrupted",
 ] as const;
-const PLAN_STEP_EXECUTION_TARGETS = ["parent", "subagent_foreground", "subagent_background"] as const;
+const PLAN_STEP_EXECUTION_TARGETS = ["parent"] as const;
 const PLAN_STEP_RISKS = ["low", "medium", "high"] as const;
 const PLAN_STEP_EFFORTS = ["small", "medium", "large"] as const;
 const PLAN_STEP_WAITING_REASONS = ["user_input", "agent_task", ""] as const;

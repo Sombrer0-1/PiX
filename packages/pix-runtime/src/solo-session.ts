@@ -29,8 +29,6 @@ import { TodoController } from "./todo/todo-controller.js";
 import { createTodoWriteTool } from "./todo/todo-tool.js";
 
 export interface SoloSessionOptions {
-  /** Lite runtime no longer mounts agent-task / workflow / subagent services. */
-  runtime?: { taskService?: unknown; workflowCacheDir?: string };
   context: ProjectExecutionContext;
   sessionOptions: CreateAgentSessionOptions & { agentDir: string; sessionManager: SessionManager };
   mcpAdapter?: McpAdapter;

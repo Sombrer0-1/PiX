@@ -99,7 +99,6 @@ export async function startPixBackend(): Promise<PixBackend> {
 
   try {
     singleSessionBridge = new SessionBridge({
-      role: "single",
       productEventCollector: productEventCollector ?? undefined,
       mockExtensionFactory: mockProvider.extensionFactory ?? undefined,
       mockModel: mockProvider.enabled
