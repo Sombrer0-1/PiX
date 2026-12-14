@@ -13,7 +13,8 @@
 
 import { reactive } from "vue";
 import { createDisplayBlockAssembler, type DisplayBlockAssembler } from "./display-blocks";
-import type { TaggedSessionEvent } from "../stores/team-store";
+import type { AgentSessionEvent } from "@/types/rpc";
+export type TaggedSessionEvent = { seatId: string; event: AgentSessionEvent; timestamp: number };
 import type { DisplayBlock } from "@/types/session";
 
 export type ThinkingBlockData = Extract<DisplayBlock, { type: "thinking" }>;

@@ -14,7 +14,6 @@ import type { ModelInfo, ThinkingLevel } from "@/types/rpc";
 import { thinkingLevelItems } from "../utils/thinking-labels";
 import { toPlain } from "../utils/plain";
 import { AGENT_TASK_DEFAULT_RUNNING_SLOTS, AGENT_TASK_MAX_RUNNING_SLOTS } from "@earendil-works/pix-runtime/shared/agent-task-types";
-import { isAbsoluteComputerUseDriverPath, type ComputerUseSettings } from "@shared/computer-use-types.js";
 import SettingsGroup from "../components/settings/SettingsGroup.vue";
 import SettingsRow from "../components/settings/SettingsRow.vue";
 import WindowTitlebar from "../components/layout/WindowTitlebar.vue";
@@ -221,7 +220,7 @@ const takeHerEyesModel = ref("");
 
 // computer-use（电脑操控）全局设置；缺省 = 全局关闭 + 全部默认值
 // （数值夹取由主进程的 resolveComputerUseSettings 读取时完成，这里保留用户原值）。
-const computerUse = ref<ComputerUseSettings>({ enabled: false });
+const computerUse = ref({ enabled: false });
 
 // Plan-mode settings (1.4.0). Empty planModelKey/planThinkingLevel mean
 // "inherit the current session model" and persist as undefined.

@@ -8,7 +8,6 @@
  */
 import { ref, onMounted } from "vue";
 import { useWorkspaceRpc } from "../../composables/useWorkspaceRpc";
-import { useTeamStore } from "../../stores/team-store";
 import type { UserMessageForForking } from "@/types/rpc";
 
 const emit = defineEmits<{
@@ -17,28 +16,20 @@ const emit = defineEmits<{
 }>();
 
 const rpc = useWorkspaceRpc();
-const teamStore = useTeamStore();
 const messages = ref<UserMessageForForking[]>([]);
 const loading = ref(true);
 const forkLabel = ref("");
 
 onMounted(async () => {
-  const mode = teamStore.teamMode;
-  if (mode) {
-    // 团队模式：不读 host 会话的用户消息（分支不是讨论面的操作）。
-    loading.value = false;
-    return;
-  }
-  try {
+    try {
     const result = await rpc.getUserMessagesForForking();
-    if (teamStore.teamMode !== mode) return;
     if (result) {
       messages.value = result;
     }
   } catch (err) {
     console.error("[ForkDialog] Failed to load messages:", err);
   } finally {
-    if (teamStore.teamMode === mode) loading.value = false;
+    loading.value = false;
   }
 });
 

@@ -20,7 +20,6 @@ import {
   type WindowLike,
 } from "./host.js";
 import { resolveProjectLocation } from "@earendil-works/pix-runtime/execution-context.js";
-import { createGitStatusService } from "./git/git-status-service.js";
 import { MessageUpdateCoalescer } from "./message-update-coalescer.js";
 import type { SessionBridge } from "./session-bridge.js";
 import type { SettingsStore } from "./settings-store.js";
@@ -36,7 +35,6 @@ import type {
 import { parseAgentTaskMaxConcurrent } from "@earendil-works/pix-runtime/shared/agent-task-types";
 import { sanitizeComputerUseSettings } from "../shared/computer-use-types.js";
 import { registerBtwIpcHandlers } from "./ipc-btw-adapters.js";
-import { registerGitIpcHandlers } from "./ipc-git-adapters.js";
 import {
   registerPlanIpcHandlers,
   resyncPlanEventForwarding,
@@ -521,21 +519,7 @@ export function registerIpcHandlers(
   // design plan §4.3.4)
   // =========================================================================
 
-  const gitStatusService = createGitStatusService();
-  registerGitIpcHandlers(ipcMain, {
-    getStatus: (location) => gitStatusService.getStatus(location as ProjectLocation),
-    openFolder: async (location) => {
-      // The isProjectLocationLike guard already ran in ipc-git-adapters, so
-      // physicalPath is only read for locations that passed it.
-      const loc = location as ProjectLocation;
-      const result = await openPath(loc.physicalPath);
-      if (result) {
-        console.warn("[ipc] Failed to open project folder:", result);
-        return { success: false, error: result };
-      }
-      return { success: true };
-    },
-  });
+  // git workdir panel removed in lite build
 
   // =========================================================================
   // Side-question (/btw) Commands (PiX 1.5.0; design plan §4.2.4)

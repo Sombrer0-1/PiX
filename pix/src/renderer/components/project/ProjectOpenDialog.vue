@@ -38,11 +38,13 @@ watch(
 );
 
 function submit(): void {
-  const path = pathValue.value.trim();
-  if (!path) return;
+  const physicalPath = pathValue.value.trim();
+  if (!physicalPath) return;
+  // resolve-project-location accepts physicalPath / logicalPath, not "path".
   emit("open", {
     environment: { kind: "windows" },
-    path,
+    physicalPath,
+    logicalPath: physicalPath,
   });
 }
 </script>

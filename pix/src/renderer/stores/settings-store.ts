@@ -98,19 +98,9 @@ export const useSettingsStore = defineStore("settings", () => {
   /** Probe WSL distros via the main process. Stores the list and any diagnostic;
    * never throws so callers can use it on mount. */
   async function loadWslDistros(): Promise<void> {
-    // Reset the loaded flag so consumers (e.g. ProjectOpenDialog) can show a
-    // loading hint while a re-probe is in flight, not just on first mount.
-    wslDistrosLoaded.value = false;
-    try {
-      const result = await api().listWslDistros();
-      wslDistros.value = result.distros ?? [];
-      wslDiagnostic.value = sanitizeUserDiagnostic(result.diagnostic);
-    } catch (err) {
-      wslDistros.value = [];
-      wslDiagnostic.value = mapDesktopApiError(err, "无法列举 WSL 发行版");
-    } finally {
-      wslDistrosLoaded.value = true;
-    }
+    wslDistros.value = [];
+    wslDiagnostic.value = null;
+    wslDistrosLoaded.value = true;
   }
 
   /** Persist global WSL defaults. Only seeds new-project dialog defaults; the

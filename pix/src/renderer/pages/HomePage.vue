@@ -95,11 +95,11 @@ async function handleOpenLocation(input: ProjectLocationInput): Promise<void> {
 }
 
 async function openRecentProject(project: ProjectInfo): Promise<void> {
+  const physicalPath = project.physicalPath || project.path;
   await resolveAndEnter({
-    environment: project.environment?.kind === "wsl"
-      ? { kind: "windows" }
-      : (project.environment || { kind: "windows" }),
-    path: project.physicalPath || project.path,
+    environment: { kind: "windows" },
+    physicalPath,
+    logicalPath: physicalPath,
   });
 }
 

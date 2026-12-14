@@ -10,13 +10,11 @@
 import { computed, onMounted, onUnmounted, ref } from "vue";
 import { watch } from "vue";
 import { useRouter } from "vue-router";
-import { useSessionStore, useTeamLeaderSessionStore } from "../stores/session-store";
+import { useSessionStore } from "../stores/session-store";
 import { useRpc } from "../composables/useRpc";
-import { useTeamLeaderRpc } from "../composables/useTeamLeaderRpc";
 import { subscribeLiveSessions, unsubscribeLiveSessions } from "../composables/useLiveSessions";
 import { useProjectStore } from "../stores/project-store";
 import { useAuthStore } from "../stores/auth-store";
-import { useTeamStore } from "../stores/team-store";
 import AppLayout from "../components/layout/AppLayout.vue";
 import LeftPanel from "../components/layout/LeftPanel.vue";
 import CenterPanel from "../components/layout/CenterPanel.vue";
@@ -27,12 +25,17 @@ import type { ProjectLocation } from "@/types/session";
 
 const router = useRouter();
 const singleSessionStore = useSessionStore();
-const teamLeaderSessionStore = useTeamLeaderSessionStore();
+const teamLeaderSessionStore = { clearSession() {}, loadMessages(_: any) {} } as any;
 const projectStore = useProjectStore();
 const authStore = useAuthStore();
-const teamStore = useTeamStore();
+const teamStore = {
+  teamMode: false,
+  lastError: null as string | null,
+  async refresh() {},
+  async toggleTeamMode() { return false; },
+};
 const singleRpc = useRpc();
-const teamLeaderRpc = useTeamLeaderRpc();
+const teamLeaderRpc = null as any;
 let unsubscribeEvent: (() => void) | null = null;
 let unsubscribeUserInput: (() => void) | null = null;
 let unsubscribeUserInputDismissed: (() => void) | null = null;

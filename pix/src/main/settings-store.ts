@@ -191,7 +191,10 @@ export class SettingsStore {
 
   getAll(): GuiSettings {
     this.pruneMissingRecentProjects();
-    return { ...defaultSettings, ...this.store.store };
+    const all = { ...defaultSettings, ...this.store.store } as GuiSettings & { wsl?: unknown; computerUse?: unknown };
+    delete all.wsl;
+    delete all.computerUse;
+    return all;
   }
 
   get<K extends keyof GuiSettings>(key: K): GuiSettings[K] {

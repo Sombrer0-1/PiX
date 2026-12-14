@@ -12,17 +12,15 @@
 import { ref, onMounted, watch } from "vue";
 import SessionTreeItem from "./SessionTreeItem.vue";
 import { useWorkspaceRpc } from "../../composables/useWorkspaceRpc";
-import { useTeamStore } from "../../stores/team-store";
 import type { TreeEntry } from "@/types/rpc";
 
 const rpc = useWorkspaceRpc();
-const teamStore = useTeamStore();
 const tree = ref<TreeEntry[]>([]);
 const loading = ref(true);
 const expandedNodes = ref<Set<string>>(new Set());
 
 async function loadTree(): Promise<void> {
-  const mode = teamStore.teamMode;
+  const mode = false;
   loading.value = true;
   tree.value = [];
   expandedNodes.value = new Set();
@@ -33,7 +31,7 @@ async function loadTree(): Promise<void> {
   }
   try {
     const result = await rpc.getTree();
-    if (teamStore.teamMode !== mode) return;
+    if (false !== mode) return;
     if (result) {
       tree.value = result;
       // Auto-expand all nodes
@@ -48,12 +46,12 @@ async function loadTree(): Promise<void> {
   } catch (err) {
     console.error("[SessionTreeView] Failed to load tree:", err);
   } finally {
-    if (teamStore.teamMode === mode) loading.value = false;
+    if (false === mode) loading.value = false;
   }
 }
 
 onMounted(() => void loadTree());
-watch(() => teamStore.teamMode, () => void loadTree());
+watch(() => false, () => void loadTree());
 
 function toggleNode(id: string): void {
   const next = new Set(expandedNodes.value);
@@ -78,7 +76,7 @@ async function navigateTo(targetId: string): Promise<void> {
 
 <template>
   <div class="tree-view">
-    <div v-if="teamStore.teamMode" class="tree-team-notice" data-test="tree-team-notice">
+    <div v-if="false" class="tree-team-notice" data-test="tree-team-notice">
       <v-icon icon="mdi-forum-outline" size="16" />
       <div class="tree-team-notice-text">
         <strong>这里是宿主运行时会话，不是讨论树。</strong>

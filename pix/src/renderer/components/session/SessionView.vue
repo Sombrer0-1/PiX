@@ -11,8 +11,6 @@ import { useWorkspaceRpc } from "../../composables/useWorkspaceRpc";
 import MessageBlock from "./MessageBlock.vue";
 import ErrorBlock from "./ErrorBlock.vue";
 import RetryNotice from "./RetryNotice.vue";
-import SubagentToolView from "./SubagentToolView.vue";
-import WorkflowRunPanel from "./WorkflowRunPanel.vue";
 import ThinkingBlock from "./ThinkingBlock.vue";
 import AgentMessageView from "./AgentMessageView.vue";
 import ToolCallDetails from "./tool-details/ToolCallDetails.vue";
@@ -500,21 +498,8 @@ async function handleSessionClick(event: MouseEvent): Promise<void> {
                  get the workflow run panel (toolName-based so old-version
                  results still mount it and fall back to store/args); all other
                  tools keep the generic item below. -->
-            <SubagentToolView
-              v-if="tool.toolName === 'agent'"
-              :result="tool.result"
-              :args="tool.args"
-              :is-error="tool.isError"
-              :tool-call-id="tool.toolCallId"
-            />
-            <WorkflowRunPanel
-              v-else-if="tool.toolName === 'workflow' || tool.toolName === 'ralph'"
-              :result="tool.result"
-              :args="tool.args"
-              :is-error="tool.isError"
-              :tool-call-id="tool.toolCallId"
-            />
-            <div v-else class="ws-tool-item" :class="{ error: tool.isError }">
+            <!-- subagent/workflow rich views removed in lite build -->
+            <div class="ws-tool-item" :class="{ error: tool.isError }">
               <button class="ws-tool-header" @click="toggleTool(block.id, tool.toolCallId)">
                 <span class="ws-tool-dot" :class="tool.isError ? 'err' : tool.result == null ? 'pending' : 'ok'"></span>
                 <span class="ws-tool-name">{{ tool.toolName || 'task' }}</span>

@@ -12,8 +12,6 @@ import { useRpc } from "../../composables/useRpc";
 import { useComposerStore } from "../../stores/composer-store";
 import { useBtw } from "../../composables/useBtw";
 import { useProjectStore } from "../../stores/project-store";
-import TeamProtocolPanel from "../team/TeamProtocolPanel.vue";
-import WindowTitlebar from "./WindowTitlebar.vue";
 import SessionView from "../session/SessionView.vue";
 import SessionTreeView from "../session/SessionTreeView.vue";
 import ForkDialog from "../session/ForkDialog.vue";
@@ -25,19 +23,10 @@ import ClarificationCard from "../input/ClarificationCard.vue";
 import ClarificationChip from "../input/ClarificationChip.vue";
 import { deriveSessionTitle } from "@/utils/session-title";
 import { useSettingsStore } from "../../stores/settings-store";
-import { useTeamStore } from "../../stores/team-store";
-import TeamDashboard from "../team/TeamDashboard.vue";
-import WorkerStatusBar from "../team/WorkerStatusBar.vue";
 import PlanModeToggle from "../plan/PlanModeToggle.vue";
 import PlanCard from "../plan/PlanCard.vue";
-import ComputerUseToggle from "../computer-use/ComputerUseToggle.vue";
-import ComputerUseActivityBar from "../computer-use/ComputerUseActivityBar.vue";
 import { usePlanStore } from "../../stores/plan-store";
-import { useWorkflowStore } from "../../stores/workflow-store";
 import { useTodoStore } from "../../stores/todo-store";
-import { useAgentTaskStore } from "../../stores/agent-task-store";
-import { useComputerUseStore } from "../../stores/computer-use-store";
-import TaskCenterView from "../agent-task/TaskCenterView.vue";
 import { btwValidateQuestion } from "@shared/types.js";
 import type { AgentTaskInfo, PlanStatus } from "@shared/types.js";
 import type { DeliverableVersion } from "@shared/team-types.js";
@@ -50,12 +39,31 @@ const soloRpc = useRpc();
 const btw = useBtw();
 const projectStore = useProjectStore();
 const settingsStore = useSettingsStore();
-const teamStore = useTeamStore();
+const teamStore = {
+  teamMode: false as boolean,
+  lastError: null as string | null,
+  pendingProtocolCount: 0,
+  isLoading: false,
+  isTeamActive: false,
+  teamName: "",
+  metrics: { totals: { cost: 0, utterances: 0 }, perSeat: {} } as any,
+  roundtable: null as any,
+  async toggleTeamMode() { return false; },
+  async refresh() {},
+  async stopRoundtable() {},
+};
+const agentTaskStore = {
+  centerOpen: false,
+  activeTasks: [] as any[],
+  waitingTasks: [] as any[],
+  tasks: [] as any[],
+  closeTaskCenter() {},
+  openTaskCenter() {},
+};
+const workflowStore = { subscribeToEvents() {} };
+const computerUseStore = { globallyEnabled: false, sessionEnabled: false };
 const planStore = usePlanStore();
-const workflowStore = useWorkflowStore();
 const todoStore = useTodoStore();
-const agentTaskStore = useAgentTaskStore();
-const computerUseStore = useComputerUseStore();
 
 /** sessionId -> 会话名（任务中心行/详情来源展示）。team 模式下任务挂在 host
  *  运行时会话上，所以取团队会话列表；席位 session 与 agent-task 无关。 */
@@ -1243,7 +1251,7 @@ function sendQuickStart(prompt: string): void {
 <template>
   <div class="center-panel" @keydown="handleSelectorKey">
     <!-- TopBar -->
-    <WindowTitlebar class="center-topbar" :reserve-window-controls="reserveWindowControls">
+    <div class="center-topbar">
       <div class="topbar-left">
         <button class="panel-toggle" aria-label="切换会话列表" :aria-expanded="leftOpen" @click="emit('toggle-left')"><v-icon icon="mdi-dock-left" size="18" /></button>
         <span class="topbar-brand">{{ teamStore.teamMode ? "圆桌讨论" : "Agent 对话" }}</span>
@@ -1270,51 +1278,6 @@ function sendQuickStart(prompt: string): void {
 
       <div class="topbar-right">
         <!-- 移交：绑定最新一版可移交交付物，切前台到 solo 后交出（FR-12 / H15）。 -->
-        <v-menu v-if="teamStore.teamMode" location="bottom end">
-          <template #activator="{ props: menuProps }">
-            <button
-              class="topbar-action handoff-action"
-              type="button"
-              :disabled="handoffBusy"
-              title="把交付物交给单人会话或规划（绑定一版具体交付物）"
-              v-bind="menuProps"
-            >
-              <v-icon icon="mdi-export-variant" size="13" />
-              <span>{{ handoffBusy ? "移交中..." : "移交" }}</span>
-            </button>
-          </template>
-          <v-list density="compact">
-            <v-list-item title="新建单人会话" subtitle="把交付物作为第一条消息" @click="runHandoff('solo')" />
-            <v-list-item title="进入规划" subtitle="作为规划请求文本" @click="runHandoff('plan')" />
-          </v-list>
-        </v-menu>
-        <div v-if="canUseTeamMode" class="workspace-mode-toggle" role="group" aria-label="工作区模式">
-          <button
-            class="workspace-mode-option"
-            :class="{ active: !teamStore.teamMode }"
-            type="button"
-            title="单人工作区"
-            :disabled="teamStore.isLoading"
-            @click="setWorkspaceMode('solo')"
-          >
-            <v-icon icon="mdi-account-outline" size="14" />
-            <span>单人</span>
-          </button>
-          <button
-            class="workspace-mode-option"
-            :class="{ active: teamStore.teamMode }"
-            type="button"
-            title="团队工作区"
-            :disabled="teamStore.isLoading"
-            @click="setWorkspaceMode('team')"
-          >
-            <v-icon icon="mdi-account-group-outline" size="14" />
-            <span>团队</span>
-            <span v-if="teamStore.pendingProtocolCount > 0" class="team-tab-badge">
-              {{ teamStore.pendingProtocolCount }}
-            </span>
-          </button>
-        </div>
         <v-menu v-model="showExecutionModeMenu" location="bottom end" :close-on-content-click="false">
           <template #activator="{ props: menuProps }">
             <button
@@ -1353,7 +1316,7 @@ function sendQuickStart(prompt: string): void {
         </v-menu>
         <button class="panel-toggle" aria-label="切换上下文面板" :aria-expanded="rightOpen" @click="emit('toggle-right')"><v-icon icon="mdi-dock-right" size="18" /></button>
       </div>
-    </WindowTitlebar>
+    </div>
 
       <nav class="workspace-toolbar" aria-label="会话视图">
         <button
@@ -1366,11 +1329,7 @@ function sendQuickStart(prompt: string): void {
           :class="{ active: !agentTaskStore.centerOpen && sessionViewMode === 'tree' }"
           @click="switchSessionView('tree')"
         >分支树</button>
-        <button
-          class="view-tab"
-          :class="{ active: agentTaskStore.centerOpen }"
-          @click="agentTaskStore.openTaskCenter()"
-        >任务</button>
+        <!-- task tab removed -->
         <button class="topbar-action create-branch-action" @click="showForkDialog = true">创建分支</button>
         <!-- 导出走 host 会话（solo）；圆桌的记录导出在交付物面板里。 -->
         <v-menu v-if="!teamStore.teamMode" v-model="showExportMenu" :close-on-content-click="true" location="bottom end">
@@ -1387,27 +1346,16 @@ function sendQuickStart(prompt: string): void {
     <!-- 任务中心:顶层渲染于 team/solo 两分支之上(假设 6:team 模式同样生效);
          打开前记住会话视图模式,关闭后回打开前视图(假设 5 期间隐藏 composer 与
          会话区,计划卡随 session-pane 一并隐藏)。 -->
-    <TaskCenterView v-if="agentTaskStore.centerOpen" :session-names="agentTaskSessionNames" />
+    <!-- TaskCenterView removed -->
 
     <!-- Team mode: the roundtable itself is the main surface (seat strip +
          timeline + attention + composer). There is no leader conversation pane
          and no SessionView here — the host runtime is not a discussion
          participant. -->
-    <template v-else-if="teamStore.teamMode">
-      <!-- Sticky seat strip -->
-      <WorkerStatusBar />
 
-      <div class="team-middle">
-        <TeamDashboard v-if="sessionViewMode === 'session'" />
-        <!-- The host runtime session is not the discussion tree; SessionTreeView
-             renders that notice for itself in team mode. -->
-        <SessionTreeView v-else />
-      </div>
-    </template>
 
     <!-- Session content (normal mode) -->
-    <template v-else>
-      <div class="session-pane">
+    <div class="session-pane">
         <div class="session-content" ref="contentArea" @scroll="handleContentScroll">
           <div class="conversation-inner" :class="{ 'conversation-empty': isEmptySession && sessionViewMode === 'session', 'conversation-tree': sessionViewMode === 'tree' }">
           <header v-if="!isEmptySession && sessionViewMode === 'session'" class="conversation-heading">
@@ -1475,7 +1423,6 @@ function sendQuickStart(prompt: string): void {
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
         </button>
       </div>
-    </template>
 
     <!-- Composer 容器在 solo 常驻（与 TaskCenterView 同级的持久层）：
          输入区只在任务中心关闭时渲染（任务中心为完整中心视图），但容器
@@ -1483,11 +1430,10 @@ function sendQuickStart(prompt: string): void {
          打开时仍可见可用。团队模式的输入是圆桌的 RoundtableComposer，它走
          TeamCommand，绝不经过 host 会话的 prompt。 -->
     <div v-if="!teamStore.teamMode" class="center-composer" :class="{ 'requests-only': agentTaskStore.centerOpen }">
-      <TeamProtocolPanel v-if="teamStore.pendingProtocolCount > 0" />
       <!-- 电脑操控活动条：composer 上方，
            会话开启且持有租约/有活动时自显示（可见性在组件内判定，
            非活动时渲染为空，故容器常驻不产生视觉占位）。 -->
-      <ComputerUseActivityBar />
+      <!-- ComputerUseActivityBar removed -->
       <div
         v-if="!agentTaskStore.centerOpen"
         class="composer-inner"
@@ -1604,7 +1550,7 @@ function sendQuickStart(prompt: string): void {
               :disable-reason="planToggleDisableReason"
               @update:armed="planArmed = $event"
             />
-            <ComputerUseToggle />
+            <!-- ComputerUseToggle removed -->
             <button
               class="composer-icon-btn"
               @click="pickFiles"

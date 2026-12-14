@@ -50,7 +50,7 @@ import type { TodoController } from "@earendil-works/pix-runtime/todo/todo-contr
 import type { WorkerThreadWorkflowEngine } from "@earendil-works/pix-runtime/workflow/engine/index.js";
 import type { WorkflowRecorder } from "@earendil-works/pix-runtime/workflow/recorder.js";
 import type { ProductEventCollector } from "./product-event-collector.js";
-import type { TeamManager } from "./team-manager.js";
+type TeamManager = { hasActiveTeam(): boolean; pause(): Promise<void> };
 import {
 	createProjectExecutionContext,
 	disposeProjectExecutionContext,
@@ -85,11 +85,6 @@ import type {
 import { type CustomApi, type CustomProviderConfig, SENTINEL, type FetchProviderModelsResult } from "../shared/custom-providers.js";
 import { fetchProviderModels, resolveApiKeyForProbe } from "./providers/fetch-models.js";
 import { processChatFiles } from "./chat-files.js";
-import { SCREENSHOT_RETENTION_CHUNK } from "./computer-use/contracts.js";
-import { createComputerActTool, createComputerObserveTool } from "./computer-use/computer-tools.js";
-import { createComputerUseExtension } from "./computer-use/computer-use-extension.js";
-import type { ComputerUseService } from "./computer-use/computer-use-service.js";
-import type { ComputerUseSessionController } from "./computer-use/session-controller.js";
 
 interface ExitPayload {
 	code: number | null;
@@ -134,7 +129,7 @@ export interface SessionBridgeOptions {
 	agentTaskService?: AgentTaskService;
 	workflowCacheDir?: string;
 	/** App-level computer-use service (PiX 1.5.0); injected by index.ts for the solo bridge only (team-leader ignores it). */
-	computerUseService?: ComputerUseService;
+	computerUseService?: unknown;
 }
 
 const TAKE_HER_EYES_TIMEOUT_MS = 45_000;
@@ -221,7 +216,7 @@ interface RuntimeGeneration extends SoloSession {
 	readonly genId: number;
 	readonly agentDir: string;
 	readonly auxiliaryUsage: AuxiliaryUsageTotals;
-	readonly computerUse: ComputerUseSessionController | null;
+	readonly computerUse: { onBackgrounded?: () => void; onForegrounded?: () => void; dispose?: () => Promise<void> } | null;
 }
 
 function globPatternToRegExp(pattern: string): RegExp {
@@ -545,7 +540,7 @@ export class SessionBridge {
 	private readonly _agentTaskService: AgentTaskService | undefined;
 	private readonly _workflowCacheDir: string | undefined;
 	/** App-level computer-use service (PiX 1.5.0); owned by index.ts, solo bridge only. */
-	private _computerUseService: ComputerUseService | undefined;
+	private _computerUseService: unknown;
 	/** First activate in this process is app_restart; later session switches are session_reopen. */
 	private _planTaskLinkHydration: PlanTaskLinkHydration = "app_restart";
 	private _session: AgentSession | null = null;
@@ -627,11 +622,7 @@ export class SessionBridge {
 		// Computer use is solo-only: the team-leader bridge ignores the
 		// injection; subagent / workflow / AgentTask sessions never mount the tools.
 		this._computerUseService = this._role === "single" ? options.computerUseService : undefined;
-		if (this._computerUseService) {
-			// The service reads the foreground controller through this provider;
-			// the bridge never exposes the driver client itself.
-			this._computerUseService.setForegroundControllerProvider(() => this._generation?.computerUse ?? null);
-		}
+		// computer-use removed
 	}
 
 	async start(location: ProjectLocation | string, guiSettings?: GuiSettings): Promise<void> {
@@ -2547,7 +2538,7 @@ export class SessionBridge {
 		const requestUserInput = (request: RequestUserInputRequest, signal?: AbortSignal) =>
 			this._requestUserInputForGeneration(userInputState, request, signal);
 		const sessionOptions = { cwd, agentDir, sessionManager, settingsManager, sessionStartEvent, requestUserInput };
-		let computerUse: ComputerUseSessionController | null = null;
+		let computerUse: { onBackgrounded?: () => void; onForegrounded?: () => void; dispose?: () => Promise<void> } | null = null;
 		let session: AgentSession | undefined;
 		try {
 			if (this._role === "single") {
@@ -2587,28 +2578,10 @@ export class SessionBridge {
 						auxiliaryUsage.cost += usage.cost;
 					},
 					recordProductEvent: (event) => this._productEventCollector?.record(event),
-					hostTools: ({ getSession, isPlanRestricted }) => {
-						const service = this._computerUseService;
-						if (!service?.isGloballyEnabled()) return {};
-						const controller = service.createController({
-							genId,
-							getSession,
-							getSessionManager: () => sessionManager,
-							isForeground: () => this._generation?.genId === genId,
-							requestUserInput,
-							isPlanRestricted,
-						});
-						computerUse = controller;
-						return {
-							extensionFactories: [createComputerUseExtension(controller, () => ({
-								keepRecent: service.getResolvedSettings().keepRecentScreenshots,
-								chunk: SCREENSHOT_RETENTION_CHUNK,
-							}))],
-							customTools: [
-								createComputerObserveTool(controller) as ToolDefinition,
-								createComputerActTool(controller) as ToolDefinition,
-							],
-						};
+					hostTools: () => {
+						// Computer-use removed in lite build.
+						computerUse = null;
+						return {};
 					},
 				});
 				this._generation = { ...solo, genId, agentDir, auxiliaryUsage, computerUse };
@@ -2674,13 +2647,9 @@ export class SessionBridge {
 	}
 
 	private async _disposeComputerUseController(
-		controller: ComputerUseSessionController | null | undefined,
+		_controller: { dispose?: () => Promise<void> } | null | undefined,
 	): Promise<void> {
-		try {
-			await controller?.dispose();
-		} catch (err: unknown) {
-			console.error("[SessionBridge] Error during computer-use controller dispose:", err);
-		}
+		// no-op: computer-use removed
 	}
 
 	private async _activateSession(session: AgentSession): Promise<void> {
@@ -2941,7 +2910,7 @@ export class SessionBridge {
 		this._backgroundSessions.set(path, record);
 		// Computer use: the detached generation is no longer foreground -
 		// revoke grants, release the desktop lease and abort an in-flight act.
-		generation.computerUse?.onBackgrounded();
+		generation.computerUse?.onBackgrounded?.();
 		// D2.7: broadcast the new live set.
 		this._broadcastSessionsState();
 		// D2.8: cap enforcement is fire-and-forget so the switch is not blocked
@@ -2982,7 +2951,7 @@ export class SessionBridge {
 		this._userInputState = record.userInput;
 		// Computer use: the re-attached generation is foreground again -
 		// re-read the session toggle entry and reconcile the active tool set.
-		record.generation.computerUse?.onForegrounded();
+		record.generation.computerUse?.onForegrounded?.();
 		// D3.3: the suspended active request is re-sent once (the renderer has
 		// no card after the switch); queued items pump through the normal FIFO
 		// now that the state is active again.
