@@ -30,11 +30,6 @@ export const useAuthStore = defineStore("auth", () => {
 
   async function refreshStatus(): Promise<void> {
     const rpc = useWorkspaceRpc();
-    if (!rpc.isConnected.value) {
-      authStatus.value = {};
-      isLoaded.value = false;
-      return;
-    }
     try {
       const status = await rpc.getAuthStatus();
       if (status) {

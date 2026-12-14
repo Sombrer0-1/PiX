@@ -531,7 +531,7 @@ await run("SettingsStore: legacy (no schemaVersion) store steps straight to 3", 
   const all = store.getAll();
   assertEqual(all.schemaVersion, 4, "legacy store migrated to 4");
   assertEqual(all.enableProductAnalytics, false, "legacy store gains enableProductAnalytics false");
-  assert(all.wsl !== undefined, "legacy store gains wsl defaults");
+  assert(!("wsl" in all), "legacy store does not restore removed WSL defaults");
   assertEqual(all.recentProjects.length, 1, "legacy project entry kept");
   assertEqual(all.recentProjects[0]!.physicalPath, realProject, "legacy project got physicalPath = path");
   assertEqual(all.recentProjects[0]!.environment.kind, "windows", "legacy project environment is windows");

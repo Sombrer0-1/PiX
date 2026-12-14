@@ -141,7 +141,6 @@ export function installWebPixApi(): PixApi {
 
   const api = {
     selectProject: () => invokeResult<string | null>("select-project"),
-    selectPiPath: async () => null,
     selectSessionFile: () => invokeResult<string | null>("select-session-file"),
     selectChatFiles: () => invokeResult<string[]>("select-chat-files"),
     getPathForFile: (file: File) => {

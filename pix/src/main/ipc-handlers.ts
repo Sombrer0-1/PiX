@@ -305,22 +305,14 @@ export function registerIpcHandlers(
   }
   handlersRegistered = true;
 
-  const FEATURE_DISABLED = "此精简版已移除该功能";
-
   // =========================================================================
   // File Dialogs
   // =========================================================================
 
-  // Native desktop dialogs were removed with Electron; stubs keep the IPC
-  // channel names so a later web UI can replace them.
+  // Native desktop dialogs were removed with Electron. The web UI asks for a
+  // server path instead of calling select-project.
   ipcMain.handle("select-project", async () => {
     return selectProjectDirectory();
-  });
-
-  // select-pi-path is kept for backward compat, but now just opens a file dialog
-  // since pi path configuration is no longer needed
-  ipcMain.handle("select-pi-path", async () => {
-    return null; // No longer needed with direct integration.
   });
 
   ipcMain.handle("select-session-file", async () => {
@@ -448,6 +440,10 @@ export function registerIpcHandlers(
     return singleSessionBridge.getActiveUserInputRequest();
   });
 
+  ipcMain.handle("get-sessions-state", () => {
+    return singleSessionBridge.getSessionsState();
+  });
+
   // =========================================================================
   // Session listing
   // =========================================================================
@@ -461,6 +457,10 @@ export function registerIpcHandlers(
       console.error("[ipc] Error listing sessions:", err);
       return [];
     }
+  });
+
+  ipcMain.handle("get-settings", () => {
+    return settingsStore.getAll();
   });
 
   ipcMain.handle("set-settings", (_event, settings: unknown) => {
@@ -490,8 +490,16 @@ export function registerIpcHandlers(
     return singleSessionBridge.isRunning();
   });
 
+  ipcMain.handle("get-background-tasks", () => {
+    return singleSessionBridge.getBackgroundTasks();
+  });
+
   ipcMain.handle("stop-background-task", (_event, taskId: string) => {
     return singleSessionBridge.stopBackgroundTask(taskId);
+  });
+
+  ipcMain.handle("mcp-get-servers", () => {
+    return singleSessionBridge.mcpGetServers();
   });
 
   ipcMain.handle("mcp-get-config", () => {
