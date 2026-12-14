@@ -20,7 +20,6 @@ import SettingsRow from "../components/settings/SettingsRow.vue";
 import WindowTitlebar from "../components/layout/WindowTitlebar.vue";
 import McpSettings from "../components/settings/McpSettings.vue";
 import CustomProviders from "../components/settings/CustomProviders.vue";
-import ComputerUseSettingsSection from "../components/settings/ComputerUseSettings.vue";
 
 const router = useRouter();
 const route = useRoute();
@@ -33,8 +32,7 @@ type SettingsSection =
   | "general"
   | "plan"
   | "images"
-  | "computer-use"
-  | "environment"
+    | "environment"
   | "resources"
   | "model"
   | "custom"
@@ -79,21 +77,14 @@ const sections: {
     description: "管理图片输入与眼睛模型。",
     keywords: "自动缩放 禁图 阻止图片 视觉 takeHerEyes 提供商",
   },
-  {
-    key: "computer-use",
-    label: "电脑操控",
-    icon: "mdi-monitor-screenshot",
-    group: "使用偏好",
-    description: "让 Agent 观察并操作本机桌面。",
-    keywords: "computer use 电脑操控 桌面 截图 驱动 cua 自动化",
-  },
+
   {
     key: "environment",
     label: "执行环境",
     icon: "mdi-console",
     group: "工作区",
-    description: "配置 Shell、网络及新项目的 WSL 默认值。",
-    keywords: "Shell 路径 Bash 命令前缀 npm HTTP 空闲超时 WSL2 发行版 Linux 目录",
+    description: "配置 Shell、网络等执行环境。",
+    keywords: "Shell 路径 Bash 命令前缀 npm HTTP 空闲超时",
   },
   {
     key: "resources",
@@ -705,7 +696,7 @@ async function saveSettings(): Promise<void> {
     saveError.value = "Agent 配置尚未保存，请恢复会话连接后重试。";
     return;
   }
-  if (wslEnabled.value && !wslDefaultCwdValid.value) {
+  if (false && wslEnabled.value && !wslDefaultCwdValid.value) {
     saveError.value = "请输入以 / 开头且不含反斜杠的 Linux 路径。";
     selectSection("environment");
     return;
@@ -729,9 +720,9 @@ async function saveSettings(): Promise<void> {
     return;
   }
   const driverPath = computerUse.value.driverPath;
-  if (typeof driverPath === "string" && driverPath !== "" && !isAbsoluteComputerUseDriverPath(driverPath)) {
+  if (false && typeof driverPath === "string" && driverPath !== "" && !isAbsoluteComputerUseDriverPath(driverPath)) {
     saveError.value = "自定义驱动路径须为绝对路径（例如 C:\\tools\\cua-driver.exe 或 /usr/local/bin/cua-driver）。";
-    selectSection("computer-use");
+    selectSection("general");
     return;
   }
   saving.value = true;
@@ -1215,11 +1206,6 @@ async function downloadAndInstall(): Promise<void> {
                 </SettingsRow>
               </SettingsGroup>
             </section>
-            <section v-show="activeSection === 'computer-use'" class="section-panel" aria-label="computer-use">
-              <h1 class="section-title">{{ sections.find((section) => section.key === "computer-use")?.label }}</h1>
-              <p class="section-desc">{{ sections.find((section) => section.key === "computer-use")?.description }}</p>
-              <ComputerUseSettingsSection v-model="computerUse" />
-            </section>
             <section v-show="activeSection === 'environment'" class="section-panel" aria-label="environment">
               <h1 class="section-title">{{ sections.find((section) => section.key === "environment")?.label }}</h1>
               <p class="section-desc">{{ sections.find((section) => section.key === "environment")?.description }}</p>
@@ -1294,50 +1280,7 @@ async function downloadAndInstall(): Promise<void> {
                 >{{ settingsStore.wslDiagnostic
                 }}<button class="inline-retry" @click="settingsStore.loadWslDistros()">重新探测</button></v-alert
               ><SettingsGroup title="WSL2">
-                <SettingsRow
-                  title="启用 WSL2"
-                  control-id="setting-wslEnabled"
-                  description="作为新建项目的默认环境，不影响当前项目。"
-                >
-                  <v-switch
-                    v-model="wslEnabled"
-                    id="setting-wslEnabled"
-                    aria-label="启用 WSL2"
-                    density="compact"
-                    label="启用 WSL2"
-                    hide-details
-                  />
-                </SettingsRow>
-                <SettingsRow title="默认发行版" control-id="setting-wslDistro" description="新项目须显式选择发行版。">
-                  <v-select
-                    v-model="wslDistro"
-                    id="setting-wslDistro"
-                    aria-label="默认发行版"
-                    density="compact"
-                    :items="wslDistroItems"
-                    item-title="title"
-                    item-value="value"
-                    hide-details
-                    :disabled="!wslEnabled || !settingsStore.wslDistrosLoaded || wslDistroItems.length === 0"
-                    no-data-text="未发现 WSL2 发行版"
-                  />
-                </SettingsRow>
-                <SettingsRow
-                  title="默认项目目录"
-                  control-id="setting-wslDefaultCwd"
-                  description="绝对 Linux 路径，以 / 开头。"
-                  wide
-                >
-                  <v-text-field
-                    v-model="wslDefaultCwd"
-                    id="setting-wslDefaultCwd"
-                    aria-label="默认项目目录"
-                    density="compact"
-                    hide-details="auto"
-                    :disabled="!wslEnabled"
-                    :error-messages="wslDefaultCwd && !wslDefaultCwdValid ? '请输入绝对 Linux 路径' : ''"
-                  />
-                </SettingsRow>
+                <!-- WSL settings removed in lite build -->
               </SettingsGroup>
             </section>
             <section v-show="activeSection === 'resources'" class="section-panel" aria-label="resources">

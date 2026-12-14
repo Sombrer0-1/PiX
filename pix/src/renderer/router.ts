@@ -1,8 +1,8 @@
 /**
- * Vue Router Configuration
+ * Vue Router Configuration (web)
  */
 
-import { createRouter, createMemoryHistory, type RouteRecordRaw } from "vue-router";
+import { createRouter, createWebHistory, type RouteRecordRaw } from "vue-router";
 import HomePage from "./pages/HomePage.vue";
 import WorkspacePage from "./pages/WorkspacePage.vue";
 import SettingsPage from "./pages/SettingsPage.vue";
@@ -26,7 +26,7 @@ const routes: RouteRecordRaw[] = [
 ];
 
 const router = createRouter({
-  history: createMemoryHistory(),
+  history: createWebHistory(),
   routes,
 });
 

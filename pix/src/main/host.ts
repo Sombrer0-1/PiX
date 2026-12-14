@@ -2,7 +2,7 @@
  * Host abstractions formerly provided by Electron.
  *
  * IPC handlers and event forwarding talk to these interfaces so the backend
- * can later sit behind HTTP/WebSocket without rewriting business logic.
+ * can sit behind HTTP/WebSocket without rewriting business logic.
  */
 
 import { execFile } from "node:child_process";
@@ -39,7 +39,13 @@ export interface WindowLike {
   off(event: "maximize" | "unmaximize" | "closed", listener: () => void): void;
 }
 
-/** In-process ipcMain stand-in. HTTP transport can call invoke() later. */
+export type EventSink = (channel: string, args: unknown[]) => void;
+
+export interface BroadcastWindow extends WindowLike {
+  addEventSink(sink: EventSink): () => void;
+}
+
+/** In-process ipcMain stand-in. HTTP transport calls invoke(). */
 export class InProcessIpcMain implements IpcMainLike {
   private readonly handlers = new Map<string, IpcHandler>();
 
@@ -59,20 +65,35 @@ export class InProcessIpcMain implements IpcMainLike {
   has(channel: string): boolean {
     return this.handlers.has(channel);
   }
+
+  channels(): string[] {
+    return [...this.handlers.keys()];
+  }
 }
 
 /** Shared bus used by the Node backend entry and registerIpcHandlers. */
 export const ipcMain = new InProcessIpcMain();
 
-/** Headless window: event sends are no-ops until a web transport is wired. */
-export function createHeadlessWindow(): WindowLike {
+/**
+ * Window stub that fans webContents.send out to registered event sinks
+ * (WebSocket clients). Desktop window chrome methods are no-ops.
+ */
+export function createBroadcastWindow(): BroadcastWindow {
   let destroyed = false;
   const listeners = new Map<string, Set<() => void>>();
+  const sinks = new Set<EventSink>();
+
   return {
     isDestroyed: () => destroyed,
     webContents: {
-      send(_channel: string, ..._args: unknown[]): void {
-        // Intentionally empty: no renderer attached in headless/Node mode.
+      send(channel: string, ...args: unknown[]): void {
+        for (const sink of sinks) {
+          try {
+            sink(channel, args);
+          } catch (err) {
+            console.warn("[host] event sink failed:", err);
+          }
+        }
       },
     },
     minimize(): void {},
@@ -95,7 +116,18 @@ export function createHeadlessWindow(): WindowLike {
     off(event, listener): void {
       listeners.get(event)?.delete(listener);
     },
+    addEventSink(sink: EventSink): () => void {
+      sinks.add(sink);
+      return () => {
+        sinks.delete(sink);
+      };
+    },
   };
+}
+
+/** @deprecated use createBroadcastWindow */
+export function createHeadlessWindow(): WindowLike {
+  return createBroadcastWindow();
 }
 
 export async function openExternal(url: string): Promise<void> {
@@ -114,7 +146,7 @@ export async function openExternal(url: string): Promise<void> {
   await execFileAsync("xdg-open", [url]);
 }
 
-/** Open a folder in the OS file manager. Returns an error string on failure (Electron shell.openPath convention). */
+/** Open a folder in the OS file manager. Returns an error string on failure. */
 export async function openPath(targetPath: string): Promise<string> {
   try {
     if (process.platform === "win32") {

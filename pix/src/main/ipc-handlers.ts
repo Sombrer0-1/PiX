@@ -30,29 +30,12 @@ import type {
   ProjectLocation,
   ProjectLocationInput,
   RpcCommand,
-  TeamCommand,
-  TeamEvent,
   ThinkingLevel,
   WslSettings,
 } from "../shared/types.js";
-import { USER_SEAT_ID } from "../shared/team-types.js";
-import type { AgentTaskService } from "@earendil-works/pix-runtime/agent-task/agent-task-service.js";
 import { parseAgentTaskMaxConcurrent } from "@earendil-works/pix-runtime/shared/agent-task-types";
 import { sanitizeComputerUseSettings } from "../shared/computer-use-types.js";
-import type { ComputerUseService } from "./computer-use/computer-use-service.js";
-// Plan/agent-task command registration and dispatch live in pure modules that
-// do not import electron at the top level, so plan-ipc.test.ts and
-// agent-task-ipc.test.ts exercise the REAL handlers with a fake adapter
-// (design plan §3 IPC harness rule). These are re-exported at the bottom.
-import {
-  registerAgentTaskIpcHandlers,
-  subscribeAgentTaskEventForwarding,
-} from "./ipc-agent-task-adapters.js";
 import { registerBtwIpcHandlers } from "./ipc-btw-adapters.js";
-import {
-  registerComputerUseIpcHandlers,
-  subscribeComputerUseEventForwarding,
-} from "./ipc-computer-use-adapters.js";
 import { registerGitIpcHandlers } from "./ipc-git-adapters.js";
 import {
   registerPlanIpcHandlers,
@@ -64,17 +47,6 @@ import {
   resyncTodoEventForwarding,
   subscribeTodoEventForwarding,
 } from "./ipc-todo-adapters.js";
-import {
-  registerWorkflowIpcHandlers,
-  resyncWorkflowEventForwarding,
-  subscribeWorkflowEventForwarding,
-} from "./ipc-workflow-adapters.js";
-import type { TeamManager } from "./team-manager.js";
-import { readWorkspaceMode, writeWorkspaceMode } from "./team-persistence.js";
-import { ROUNDTABLE_FILES, roundtableFilePath } from "./team/constants.js";
-import { detectLegacyTeamSnapshot } from "./team/legacy-snapshot.js";
-import { RoundtablePersistence, SNAPSHOT_DEBOUNCE_MS } from "./team/persistence.js";
-import { WslDistroResolver } from "@earendil-works/pix-runtime/wsl/wsl-distro.js";
 
 let handlersRegistered = false;
 let eventForwardingSetup = false;
@@ -126,6 +98,9 @@ function isProjectEnvironment(value: unknown): value is ProjectLocation["environ
   if (env.kind === "wsl") return typeof env.distro === "string" && env.distro.length > 0;
   return false;
 }
+
+
+
 
 /**
  * Runtime type guard for ProjectLocation received from the renderer. Structural
@@ -376,69 +351,10 @@ async function readSessionHeaderId(sessionPath: string): Promise<string | undefi
   return undefined;
 }
 
-/**
- * 读一场的 meta.json lifecycle。`null` = 文件此刻还读不到/损坏/roundtableId 不符，
- * 与「读到了但 lifecycle 是 stopped」明确区分：只有前者才值得等下一次重试。
- */
-function readRoundtableLifecycle(physicalCwd: string, roundtableId: string): string | null {
-  try {
-    const raw = readFileSync(roundtableFilePath(physicalCwd, roundtableId, ROUNDTABLE_FILES.meta), "utf8");
-    const meta = JSON.parse(raw) as { roundtableId?: unknown; state?: { lifecycle?: unknown } };
-    if (meta.roundtableId !== roundtableId) {
-      return null;
-    }
-    return typeof meta.state?.lifecycle === "string" ? meta.state.lifecycle : null;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * H33: 本工作区是否存在可恢复的圆桌。读 `roundtables/<sha1(physicalCwd)>/current.json`
- * 拿到 roundtableId，再读该场 `meta.json` 的 `state.lifecycle`：只有 `active` /
- * `paused` 才算可恢复（归档场在 archive/ 下，指针也已清，永远读不到）。禁止
- * `existsSync` 带 `*`，禁止把旧 `team-state/<sha1>/team.json` 当作可恢复场（H14）。
- *
- * 指针解析复用 RoundtablePersistence（与 TeamManager 同一套容错）；meta.json 只读
- * 这一份小文件，不走 loadLatest（后者会 replay 整条 timeline.jsonl）。
- */
-async function hasResumableRoundtable(physicalCwd: string): Promise<boolean> {
-  // 工作区级探针：实例的 roundtableId 不参与指针读取（TeamManager 同理）。
-  const probe = new RoundtablePersistence({ physicalCwd, roundtableId: "bootstrap" });
-  const roundtableId = await probe.readCurrentPointer().catch((): string | null => null);
-  if (roundtableId === null) {
-    return false;
-  }
-  // TeamManager 的快照写盘是 debounce 的（SNAPSHOT_DEBOUNCE_MS，且窗口不会被后续
-  // 写入推后），所以「刚建出来的场」可能只有指针、meta.json 还没落盘。等一个窗口
-  // 再读，免得把正在跑的场报成不可恢复；窗口过后仍读不到才是真正的悬空指针
-  // （崩溃在两次写之间、目录被删），照旧 false。
-  for (let attempt = 0; attempt < 3; attempt++) {
-    if (attempt > 0) {
-      await new Promise<void>((resolve) => setTimeout(resolve, SNAPSHOT_DEBOUNCE_MS + 20));
-    }
-    const lifecycle = readRoundtableLifecycle(physicalCwd, roundtableId);
-    if (lifecycle !== null) {
-      return lifecycle === "active" || lifecycle === "paused";
-    }
-  }
-  return false;
-}
-
-/** 工作区级 legacy ack（H14）：`roundtables/<sha1>/ack.json`，与 roundtableId 无关。 */
-async function writeLegacySnapshotAck(physicalCwd: string): Promise<void> {
-  const probe = new RoundtablePersistence({ physicalCwd, roundtableId: "bootstrap" });
-  await probe.writeAck(physicalCwd, { legacySnapshotNoticeAck: true });
-}
-
 export function registerIpcHandlers(
   win: WindowLike,
   singleSessionBridge: SessionBridge,
-  teamLeaderSessionBridge: SessionBridge,
   settingsStore: SettingsStore,
-  teamManager: TeamManager,
-  agentTaskService: AgentTaskService,
-  computerUseService?: ComputerUseService,
 ): void {
   setCurrentWindow(win);
 
@@ -447,6 +363,8 @@ export function registerIpcHandlers(
     return;
   }
   handlersRegistered = true;
+
+  const FEATURE_DISABLED = "此精简版已移除该功能";
 
   // =========================================================================
   // File Dialogs
@@ -476,38 +394,14 @@ export function registerIpcHandlers(
   // Session Lifecycle
   // =========================================================================
 
-  async function disposeTeamRuntime(preserveSnapshot: boolean): Promise<void> {
-    try {
-      if (teamManager.hasActiveTeam()) {
-        if (preserveSnapshot) {
-          // 保留快照 = 暂停：停一切团队模型调用，指针与 snapshot 都不动，下次进入
-          // team 模式仍能恢复（§7.4）。归档是显式 stop 的语义（§6.3）。
-          await teamManager.pause();
-        } else {
-          await teamManager.stop();
-        }
-      }
-    } finally {
-      // Always detach the leader bridge even if worker shutdown reports an
-      // error; otherwise the old mode can keep receiving commands/events.
-      await teamLeaderSessionBridge.dispose();
-    }
-  }
-
+  // Team / roundtable runtime removed in lite build.
   ipcMain.handle("start-pi", async (_event, location: unknown) => {
     if (!isProjectLocation(location)) {
       return { success: false, error: "Invalid project location." };
     }
     try {
-      // Starting the single runtime is also a mode switch. Preserve any team
-      // snapshot so it can be restored when Team mode is entered again.
-      await disposeTeamRuntime(true);
       await singleSessionBridge.start(location, settingsStore.getAll());
-      // start() created a fresh PlanController; re-attach the plan-event
-      // forwarding so the mirror converges without waiting for the next
-      // plan command.
       resyncPlanEventForwarding();
-      resyncWorkflowEventForwarding();
       resyncTodoEventForwarding();
       return { success: true };
     } catch (err: unknown) {
@@ -522,106 +416,30 @@ export function registerIpcHandlers(
       console.error("[ipc] Error during single session dispose:", err);
     }
     resyncPlanEventForwarding();
-    resyncWorkflowEventForwarding();
     resyncTodoEventForwarding();
     return { success: true };
   });
 
-  ipcMain.handle("start-team-runtime", async (_event, location: unknown) => {
-    if (!isProjectLocation(location)) {
-      return { success: false, error: "Invalid project location." };
-    }
-    try {
-      // A workspace has one active mode. Clear any previous Team runtime and
-      // stop the single runtime before bringing up the independent leader.
-      await disposeTeamRuntime(true);
-      await singleSessionBridge.dispose();
-      resyncPlanEventForwarding();
-      resyncWorkflowEventForwarding();
-      resyncTodoEventForwarding();
-      await teamLeaderSessionBridge.start(location, settingsStore.getAll());
-      // TeamManager.initialize takes the borrowed leader context (S8); the
-      // leader SessionBridge owns the backend and TeamManager never disposes it
-      // (wsl_plan.md §4.8).
-      const context = teamLeaderSessionBridge.getExecutionContext();
-      if (!context) {
-        throw new Error("TeamManager initialization failed: execution context unavailable");
-      }
-      const authStorage = teamLeaderSessionBridge.getAuthStorage();
-      if (!authStorage) {
-        throw new Error("TeamManager initialization failed: auth storage unavailable");
-      }
-      await teamManager.initialize(context, authStorage);
-      return { success: true };
-    } catch (err: unknown) {
-      try {
-        if (teamManager.hasActiveTeam()) {
-          await teamManager.pause();
-        }
-      } catch (stopErr) {
-        console.error("[ipc] TeamManager rollback failed:", stopErr);
-      }
-      try {
-        await teamLeaderSessionBridge.dispose();
-      } catch (disposeErr) {
-        console.error("[ipc] Team leader rollback failed:", disposeErr);
-      }
-      return { success: false, error: err instanceof Error ? err.message : String(err) };
-    }
+  ipcMain.handle("start-team-runtime", async () => {
+    return { success: false, error: FEATURE_DISABLED };
   });
 
   ipcMain.handle("stop-team-runtime", async () => {
-    try {
-      // Preserve the snapshot. Explicit stop_team remains the disband action.
-      await disposeTeamRuntime(true);
-    } catch (err) {
-      console.error("[ipc] Error during team leader session dispose:", err);
-    }
     return { success: true };
   });
 
-  ipcMain.handle("has-team-snapshot", async (_event, location: unknown) => {
-    // H33: the active-roundtable pointer is keyed by the physical cwd hash
-    // (team/persistence.ts); the logical path never participates in the key
-    // (wsl_plan.md §4.8). The old team.json is NOT a snapshot (H14).
-    if (!isProjectLocation(location)) return false;
-    return hasResumableRoundtable(location.physicalPath);
+  ipcMain.handle("has-team-snapshot", async () => false);
+
+  ipcMain.handle("has-legacy-team-snapshot", async () => false);
+
+  ipcMain.handle("ack-legacy-team-snapshot", async () => {
+    return { success: true };
   });
 
-  ipcMain.handle("has-legacy-team-snapshot", async (_event, location: unknown) => {
-    // H14 / AC-13: only probes the old `team-state/<sha1>/team.json`; it never
-    // counts as a restorable roundtable (LEGACY_SNAPSHOT_RESTORABLE === false).
-    if (!isProjectLocation(location)) return false;
-    if (!detectLegacyTeamSnapshot(location.physicalPath)) return false;
-    // AC-13「只提示一次」的判定必须在主进程：ack 落盘（ack-legacy-team-snapshot）
-    // 之后探针就得是 false，否则每次从首页打开这个工作区都会再弹一次确认框。
-    // ack.json 是工作区级的，与 roundtableId 无关（readAck 自身容错，读不出来=没确认）。
-    const probe = new RoundtablePersistence({ physicalCwd: location.physicalPath, roundtableId: "bootstrap" });
-    const ack = await probe.readAck(location.physicalPath);
-    return ack.legacySnapshotNoticeAck !== true;
-  });
+  ipcMain.handle("get-workspace-mode", async () => "solo" as const);
 
-  ipcMain.handle("ack-legacy-team-snapshot", async (_event, location: unknown) => {
-    if (!isProjectLocation(location)) {
-      return { success: false, error: "Invalid project location." };
-    }
-    try {
-      await writeLegacySnapshotAck(location.physicalPath);
-      return { success: true };
-    } catch (err: unknown) {
-      return { success: false, error: err instanceof Error ? err.message : String(err) };
-    }
-  });
-
-  ipcMain.handle("get-workspace-mode", async (_event, location: unknown) => {
-    if (!isProjectLocation(location)) return null;
-    return readWorkspaceMode(location.physicalPath);
-  });
-
-  ipcMain.handle("set-workspace-mode", async (_event, location: unknown, mode: "team" | "solo") => {
-    if (!isProjectLocation(location)) return;
-    if (mode !== "team" && mode !== "solo") return;
-    await writeWorkspaceMode(location.physicalPath, mode);
+  ipcMain.handle("set-workspace-mode", async () => {
+    // Team mode removed; always solo.
   });
 
   // =========================================================================
@@ -629,28 +447,7 @@ export function registerIpcHandlers(
   // =========================================================================
 
   ipcMain.handle("list-wsl-distros", async () => {
-    try {
-      const resolver = new WslDistroResolver();
-      const distros = await resolver.list();
-      // v1 accepts only WSL2 (version 2) distros (wsl_plan §4.4 / §1.5). Filter
-      // at the source so both the open-project dialog and the global settings
-      // page only ever offer v2 distros; a v1-only host surfaces a diagnostic
-      // instead of a selectable-but-failing list (wsl_plan §5.1 step 2).
-      const v2Distros = distros.filter((d) => d.version === 2);
-      if (v2Distros.length === 0) {
-        const diagnostic =
-          distros.length === 0
-            ? "No WSL2 distros found. Install WSL2 and at least one distro (e.g. `wsl --install -d Ubuntu`), then ensure it is version 2."
-            : "Found WSL distros, but none are version 2. Convert or reinstall a distro as version 2 (e.g. `wsl --set-version <Distro> 2`).";
-        return { distros: v2Distros, diagnostic };
-      }
-      return { distros: v2Distros };
-    } catch (err: unknown) {
-      return {
-        distros: [],
-        diagnostic: err instanceof Error ? err.message : String(err),
-      };
-    }
+    return { distros: [], diagnostic: "WSL 支持已从此精简版移除" };
   });
 
   ipcMain.handle("resolve-project-location", async (_event, input: unknown) => {
@@ -666,12 +463,7 @@ export function registerIpcHandlers(
   });
 
   ipcMain.handle("get-execution-environment", () => {
-    // The workspace has one active mode. Prefer the team leader environment
-    // when a team runtime is active; otherwise report the single runtime.
-    return (
-      teamLeaderSessionBridge.getExecutionEnvironment() ??
-      singleSessionBridge.getExecutionEnvironment()
-    );
+    return singleSessionBridge.getExecutionEnvironment();
   });
 
   // =========================================================================
@@ -718,28 +510,11 @@ export function registerIpcHandlers(
 
   registerTodoIpcHandlers(ipcMain, () => singleSessionBridge.getTodoController());
 
-  // =========================================================================
-  // Workflow Commands (PiX 1.4.3; recorder of the current solo generation,
-  // design plan §3)
-  // =========================================================================
+  // Workflow IPC removed in lite build.
 
-  registerWorkflowIpcHandlers(
-    ipcMain,
-    () => singleSessionBridge.getWorkflowRecorder(),
-    () => singleSessionBridge.getWorkflowEngine(),
-  );
+  // Agent-task IPC removed in lite build.
 
-  // =========================================================================
-  // Agent Task Commands (PiX 1.4.1; app-level AgentTaskService, design plan §3)
-  // =========================================================================
-
-  registerAgentTaskIpcHandlers(ipcMain, agentTaskService);
-
-  // =========================================================================
-  // Computer Use Commands (PiX 1.5.0; app-level ComputerUseService)
-  // =========================================================================
-
-  registerComputerUseIpcHandlers(ipcMain, () => computerUseService ?? null);
+  // Computer-use IPC removed in lite build.
 
   // =========================================================================
   // Git Workdir Commands (PiX 1.5.0; read-only git status + open folder,
@@ -775,40 +550,16 @@ export function registerIpcHandlers(
   // Team Commands
   // =========================================================================
 
-  ipcMain.handle("team-command", async (_event, command: unknown) => {
-    if (!isTeamCommand(command)) {
-      return { success: false, code: "invalid_team_command", error: `Invalid team command: ${JSON.stringify(command)}` };
-    }
-    try {
-      const result = await executeTeamCommand(teamManager, command);
-      return { success: true, data: result };
-    } catch (err: unknown) {
-      return { success: false, code: "team_command_failed", error: err instanceof Error ? err.message : String(err) };
-    }
+  ipcMain.handle("team-command", async () => {
+    return { success: false, code: "feature_removed", error: FEATURE_DISABLED };
   });
 
-  ipcMain.handle("team-leader-command", async (_event, command: unknown) => {
-    if (!isRpcCommand(command)) {
-      return { success: false, error: `Invalid command: ${JSON.stringify(command)}` };
-    }
-    try {
-      const result = await executeCommand(teamLeaderSessionBridge, command);
-      return { success: true, data: result };
-    } catch (err: unknown) {
-      return { success: false, error: err instanceof Error ? err.message : String(err) };
-    }
+  ipcMain.handle("team-leader-command", async () => {
+    return { success: false, error: FEATURE_DISABLED };
   });
 
-  ipcMain.handle("team-leader-command-async", async (_event, command: unknown) => {
-    if (!isRpcCommand(command)) {
-      return { success: false, error: `Invalid command: ${JSON.stringify(command)}` };
-    }
-    try {
-      await executeCommand(teamLeaderSessionBridge, command);
-      return { success: true };
-    } catch (err: unknown) {
-      return { success: false, error: err instanceof Error ? err.message : String(err) };
-    }
+  ipcMain.handle("team-leader-command-async", async () => {
+    return { success: false, error: FEATURE_DISABLED };
   });
 
   // =========================================================================
@@ -819,9 +570,7 @@ export function registerIpcHandlers(
     return singleSessionBridge.getActiveUserInputRequest();
   });
 
-  ipcMain.handle("get-team-leader-pending-user-input-request", () => {
-    return teamLeaderSessionBridge.getActiveUserInputRequest();
-  });
+  ipcMain.handle("get-team-leader-pending-user-input-request", () => null);
 
   // Stage B D7: initial pull of the background live-session state so a remount
   // (or a renderer that missed earlier broadcasts) converges without waiting
@@ -847,15 +596,7 @@ export function registerIpcHandlers(
     }
   });
 
-  ipcMain.handle("list-team-leader-sessions", async (_event, location: unknown) => {
-    if (!isProjectLocation(location)) return [];
-    try {
-      return await teamLeaderSessionBridge.listSessions(location);
-    } catch (err) {
-      console.error("[ipc] Error listing team leader sessions:", err);
-      return [];
-    }
-  });
+  ipcMain.handle("list-team-leader-sessions", async () => []);
 
   // =========================================================================
   // Settings
@@ -873,13 +614,6 @@ export function registerIpcHandlers(
     settingsStore.setMany(sanitizedSettings);
     const nextSettings = settingsStore.getAll();
     singleSessionBridge.updateGuiSettings(nextSettings);
-    teamLeaderSessionBridge.updateGuiSettings(nextSettings);
-    agentTaskService.syncMaxConcurrentSlotsFromSettings();
-    // Computer use is app-level: the global switch fan-out (revoke/stop) goes
-    // straight to the service, not through the bridge.
-    if (Object.hasOwn(sanitizedSettings, "computerUse")) {
-      computerUseService?.updateSettings(nextSettings.computerUse);
-    }
     return { success: true };
   });
 
@@ -899,9 +633,7 @@ export function registerIpcHandlers(
     return singleSessionBridge.isRunning();
   });
 
-  ipcMain.handle("is-team-leader-running", () => {
-    return teamLeaderSessionBridge.isRunning();
-  });
+  ipcMain.handle("is-team-leader-running", () => false);
 
   ipcMain.handle("get-background-tasks", () => {
     return singleSessionBridge.getBackgroundTasks();
@@ -911,13 +643,9 @@ export function registerIpcHandlers(
     return singleSessionBridge.stopBackgroundTask(taskId);
   });
 
-  ipcMain.handle("get-team-leader-background-tasks", () => {
-    return teamLeaderSessionBridge.getBackgroundTasks();
-  });
+  ipcMain.handle("get-team-leader-background-tasks", async () => []);
 
-  ipcMain.handle("stop-team-leader-background-task", (_event, taskId: string) => {
-    return teamLeaderSessionBridge.stopBackgroundTask(taskId);
-  });
+  ipcMain.handle("stop-team-leader-background-task", async () => ({ found: false }));
 
 
   // =========================================================================
@@ -940,21 +668,13 @@ export function registerIpcHandlers(
     return singleSessionBridge.mcpReadResource(serverName, uri);
   });
 
-  ipcMain.handle("team-leader-mcp-get-servers", () => {
-    return teamLeaderSessionBridge.mcpGetServers();
-  });
+  ipcMain.handle("team-leader-mcp-get-servers", async () => []);
 
-  ipcMain.handle("team-leader-mcp-get-config", () => {
-    return teamLeaderSessionBridge.mcpGetConfig();
-  });
+  ipcMain.handle("team-leader-mcp-get-config", async () => ({ configPaths: [], errors: [] }));
 
-  ipcMain.handle("team-leader-mcp-list-resources", async (_event, serverName?: string) => {
-    return teamLeaderSessionBridge.mcpListResources(serverName);
-  });
+  ipcMain.handle("team-leader-mcp-list-resources", async () => []);
 
-  ipcMain.handle("team-leader-mcp-read-resource", async (_event, serverName: string | undefined, uri: string) => {
-    return teamLeaderSessionBridge.mcpReadResource(serverName, uri);
-  });
+  ipcMain.handle("team-leader-mcp-read-resource", async () => ({ server: "", contents: [] }));
 
   // =========================================================================
   // Auto Update (desktop updater removed with Electron)
@@ -1020,25 +740,18 @@ export function registerIpcHandlers(
   ipcMain.handle("delete-session", async (_event, sessionPath: string) => {
     try {
       const resolved = resolve(sessionPath);
-      // Guard: only delete session files, never arbitrary paths
       const agentDir = resolve(getAgentDir());
       const sessionDirs = [
         resolve(join(agentDir, "sessions")),
-        resolve(join(agentDir, "team-leader-sessions")),
       ];
       if (!sessionDirs.some((sessionDir) => isPathInsideDirectory(resolved, sessionDir))) {
         return { success: false, error: "Invalid session path" };
       }
       if (existsSync(resolved)) {
-        const sessionId = await readSessionHeaderId(resolved);
-        if (sessionId) {
-          await agentTaskService.deleteTasksForParentSession(sessionId);
-        }
         rmSync(resolved, { recursive: true, force: true });
-        return { success: true };
       }
-      return { success: false, error: "Session file not found" };
-    } catch (err) {
+      return { success: true };
+    } catch (err: unknown) {
       return { success: false, error: err instanceof Error ? err.message : String(err) };
     }
   });
@@ -1130,14 +843,12 @@ async function executeCommand(bridge: SessionBridge, cmd: RpcCommand): Promise<u
       // plan-event forwarding so the renderer mirror converges to the new
       // session's plan (the re-sync pushes a fresh snapshot on change).
       resyncPlanEventForwarding();
-      resyncWorkflowEventForwarding();
       resyncTodoEventForwarding();
       return result;
     }
     case "fork": {
       const result = await bridge.fork(cmd.entryId, cmd.position ?? "before", cmd.label);
       resyncPlanEventForwarding();
-      resyncWorkflowEventForwarding();
       resyncTodoEventForwarding();
       return result;
     }
@@ -1149,14 +860,12 @@ async function executeCommand(bridge: SessionBridge, cmd: RpcCommand): Promise<u
         label: cmd.label,
       });
       resyncPlanEventForwarding();
-      resyncWorkflowEventForwarding();
       resyncTodoEventForwarding();
       return result;
     }
     case "clone": {
       const result = await bridge.clone();
       resyncPlanEventForwarding();
-      resyncWorkflowEventForwarding();
       resyncTodoEventForwarding();
       return result;
     }
@@ -1190,7 +899,6 @@ async function executeCommand(bridge: SessionBridge, cmd: RpcCommand): Promise<u
       // Like switch_session/fork/clone: the new session owns a fresh
       // PlanController, so re-sync plan-event forwarding to it.
       resyncPlanEventForwarding();
-      resyncWorkflowEventForwarding();
       resyncTodoEventForwarding();
       return result;
     }
@@ -1250,12 +958,6 @@ async function executeCommand(bridge: SessionBridge, cmd: RpcCommand): Promise<u
 // Event Forwarding
 // ===========================================================================
 
-/**
- * §4.12 的 seat_event 载荷。TeamEvent 用的是 shared/types.ts 的 AgentSessionEvent，
- * 而 SDK 事件（消息更新合并器的入参）是 pi-coding-agent 自己的结构等价类型：两套
- * AgentMessage 定义只有 index signature 的差别，跨界沿用既有的一次性断言约定。
- */
-type TeamSeatEvent = Extract<TeamEvent, { type: "seat_event" }>;
 
 /**
  * Set up event forwarding from SessionBridge to renderer.
@@ -1267,68 +969,12 @@ type TeamSeatEvent = Extract<TeamEvent, { type: "seat_event" }>;
 export function setupEventForwarding(
   getWin: () => WindowLike | null,
   singleSessionBridge: SessionBridge,
-  teamLeaderSessionBridge: SessionBridge,
-  teamManager: TeamManager,
-  agentTaskService: AgentTaskService,
-  computerUseService?: ComputerUseService,
 ): void {
   if (eventForwardingSetup) return;
   eventForwardingSetup = true;
 
-  // Forward TeamManager roundtable events. Only the `seat_event` stream (a seat
-  // AgentSession's raw events) is coalesced, and it gets its OWN coalescer
-  // instance(s) - never the pi-event one (plan §7.2). `timeline_item` and every
-  // other roundtable event reach the renderer immediately (AC-2 / §5.2: the
-  // timeline has a 2s budget and must not wait for a 50ms merge window).
-  //
-  // One coalescer per seat: a single shared instance would merge the
-  // thinking/text deltas of two seats that stream concurrently (the class holds
-  // exactly one pending message_update), mis-attributing one seat's tokens to
-  // another. Per-seat instances keep the documented merge rules inside one
-  // seat's own stream. DEFAULT_COALESCE_INTERVAL_MS is untouched.
-  const seatEventCoalescers = new Map<string, MessageUpdateCoalescer>();
-  function seatEventCoalescer(seatId: string): MessageUpdateCoalescer {
-    let coalescer = seatEventCoalescers.get(seatId);
-    if (coalescer === undefined) {
-      coalescer = new MessageUpdateCoalescer((event) => {
-        const win = getWin();
-        if (win && !win.isDestroyed()) {
-          const seatEvent: TeamSeatEvent = {
-            type: "seat_event",
-            seatId,
-            event: event as unknown as TeamSeatEvent["event"],
-          };
-          win.webContents.send("team-event", seatEvent);
-        }
-      });
-      seatEventCoalescers.set(seatId, coalescer);
-    }
-    return coalescer;
-  }
-  eventForwardingUnsubscribes.push(teamManager.onEvent((event) => {
-    if (event.type === "seat_event") {
-      seatEventCoalescer(event.seatId).push(event.event as AgentSessionEvent);
-      return;
-    }
-    const win = getWin();
-    if (win && !win.isDestroyed()) {
-      win.webContents.send("team-event", event);
-    }
-  }));
-  eventForwardingUnsubscribes.push(() => {
-    for (const coalescer of seatEventCoalescers.values()) {
-      coalescer.dispose();
-    }
-    seatEventCoalescers.clear();
-  });
-
   // Forward ordinary session events. message_update events are coalesced on a
-  // fixed 50ms window before crossing the IPC boundary (perf SDD §4.2); markers
-  // and all other event types flush the pending update and pass through
-  // immediately, preserving event order. The sink keeps the window-alive check.
-  // The bridge types its events with the shared serialized AgentSessionEvent;
-  // at runtime they are the core AgentSessionEvent objects (session-bridge
-  // casts on emit), so the coalescer sees the core type.
+  // fixed 50ms window before crossing the transport boundary.
   const piEventCoalescer = new MessageUpdateCoalescer((event) => {
     const win = getWin();
     if (win && !win.isDestroyed()) {
@@ -1347,9 +993,6 @@ export function setupEventForwarding(
     }
   }));
 
-  // Dismissals forward on their own channels, preserving the bridge's event
-  // order (a dismissal always precedes the following request). ipc-handlers
-  // never generates dismissals and never maintains UI state.
   eventForwardingUnsubscribes.push(singleSessionBridge.onUserInputDismissed((event) => {
     const win = getWin();
     if (win && !win.isDestroyed()) {
@@ -1357,9 +1000,6 @@ export function setupEventForwarding(
     }
   }));
 
-  // Stage B D7: background live-session state (liveness badges). Pushed on the
-  // dedicated pi-sessions-state channel at detach/attach/state-change/finalize;
-  // small payloads, never coalesced.
   eventForwardingUnsubscribes.push(singleSessionBridge.onSessionsState((payload) => {
     const win = getWin();
     if (win && !win.isDestroyed()) {
@@ -1367,7 +1007,6 @@ export function setupEventForwarding(
     }
   }));
 
-  // Lifecycle: ready
   eventForwardingUnsubscribes.push(singleSessionBridge.onLifecycle("ready", () => {
     const win = getWin();
     if (win && !win.isDestroyed()) {
@@ -1375,7 +1014,6 @@ export function setupEventForwarding(
     }
   }));
 
-  // Lifecycle: exit
   eventForwardingUnsubscribes.push(singleSessionBridge.onLifecycle("exit", (data) => {
     const win = getWin();
     if (win && !win.isDestroyed()) {
@@ -1383,7 +1021,6 @@ export function setupEventForwarding(
     }
   }));
 
-  // Lifecycle: error
   eventForwardingUnsubscribes.push(singleSessionBridge.onLifecycle("error", (err) => {
     const win = getWin();
     if (win && !win.isDestroyed()) {
@@ -1391,9 +1028,6 @@ export function setupEventForwarding(
     }
   }));
 
-  // Forward PlanController events (PiX 1.4.0) on the dedicated plan-event
-  // channel. The controller instance is re-resolved per event because each
-  // solo runtime generation owns its own PlanController.
   eventForwardingUnsubscribes.push(
     subscribePlanEventForwarding(
       () => {
@@ -1404,11 +1038,6 @@ export function setupEventForwarding(
     ),
   );
 
-  // Forward TodoController events (R3) on the dedicated todo-event channel.
-  // Like the PlanController, each solo runtime generation owns its own
-  // TodoController, so the subscription is re-synced to the current instance
-  // (command-time hook + the session-switching and runtime start-stop paths
-  // via resyncTodoEventForwarding).
   eventForwardingUnsubscribes.push(
     subscribeTodoEventForwarding(
       () => {
@@ -1418,103 +1047,6 @@ export function setupEventForwarding(
       () => singleSessionBridge.getTodoController(),
     ),
   );
-
-  // Forward WorkflowRecorder fold changes (PiX 1.4.3) on the dedicated
-  // workflow-event channel. Like the PlanController, each solo runtime
-  // generation owns its own recorder, so the subscription is re-synced to
-  // the current instance (command-time hook + the session-switching paths
-  // via resyncWorkflowEventForwarding). The entry stream for the recorder's
-  // restore fallback is injected here: the adapter never imports
-  // SessionBridge, and the bridge restores the same entries at generation
-  // activation (plan §2.3), so a swapped-instance resync re-folding them is
-  // idempotent (the recorder dedups restored records).
-  eventForwardingUnsubscribes.push(
-    subscribeWorkflowEventForwarding(
-      () => {
-        const win = getWin();
-        return win && !win.isDestroyed() ? win.webContents : null;
-      },
-      () => singleSessionBridge.getWorkflowRecorder(),
-      () => singleSessionBridge.getSessionWorkflowEntries(),
-    ),
-  );
-
-  // Forward AgentTaskService events (PiX 1.4.1) on the dedicated agent-task
-  // channels. The service is app-level and stable for the process lifetime, so
-  // one subscription at setup time is enough (unlike the per-session
-  // PlanController, which needs the command-time re-sync hook).
-  eventForwardingUnsubscribes.push(
-    subscribeAgentTaskEventForwarding(
-      () => {
-        const win = getWin();
-        return win && !win.isDestroyed() ? win.webContents : null;
-      },
-      agentTaskService,
-    ),
-  );
-
-  // Forward ComputerUseService events (PiX 1.5.0) on the dedicated
-  // computer-use-event channel. Same app-level lifetime as AgentTaskService:
-  // one subscription at setup time, released by teardownEventForwarding.
-  if (computerUseService) {
-    eventForwardingUnsubscribes.push(
-      subscribeComputerUseEventForwarding(
-        computerUseService,
-        () => {
-          const win = getWin();
-          return win && !win.isDestroyed() ? win.webContents : null;
-        },
-      ),
-    );
-  }
-
-  // Forward Team leader AgentSession events on dedicated channels. Same
-  // message_update coalescing as the pi-event channel above (perf SDD §4.2).
-  const teamLeaderEventCoalescer = new MessageUpdateCoalescer((event) => {
-    const win = getWin();
-    if (win && !win.isDestroyed()) {
-      win.webContents.send("team-leader-event", event);
-    }
-  });
-  eventForwardingUnsubscribes.push(teamLeaderSessionBridge.onEvent((event) => {
-    teamLeaderEventCoalescer.push(event as AgentSessionEvent);
-  }));
-  eventForwardingUnsubscribes.push(() => teamLeaderEventCoalescer.dispose());
-
-  eventForwardingUnsubscribes.push(teamLeaderSessionBridge.onUserInputRequest((request) => {
-    const win = getWin();
-    if (win && !win.isDestroyed()) {
-      win.webContents.send("team-leader-user-input-request", request);
-    }
-  }));
-
-  eventForwardingUnsubscribes.push(teamLeaderSessionBridge.onUserInputDismissed((event) => {
-    const win = getWin();
-    if (win && !win.isDestroyed()) {
-      win.webContents.send("team-leader-user-input-dismissed", event);
-    }
-  }));
-
-  eventForwardingUnsubscribes.push(teamLeaderSessionBridge.onLifecycle("ready", () => {
-    const win = getWin();
-    if (win && !win.isDestroyed()) {
-      win.webContents.send("team-leader-ready");
-    }
-  }));
-
-  eventForwardingUnsubscribes.push(teamLeaderSessionBridge.onLifecycle("exit", (data) => {
-    const win = getWin();
-    if (win && !win.isDestroyed()) {
-      win.webContents.send("team-leader-exit", data);
-    }
-  }));
-
-  eventForwardingUnsubscribes.push(teamLeaderSessionBridge.onLifecycle("error", (err) => {
-    const win = getWin();
-    if (win && !win.isDestroyed()) {
-      win.webContents.send("team-leader-error", { message: err.message ?? String(err) });
-    }
-  }));
 }
 
 export function teardownEventForwarding(): void {
@@ -1566,229 +1098,9 @@ const VALID_TEAM_COMMAND_TYPES = new Set([
   "delete_preset",
 ]);
 
-/**
- * Runtime guard for the roundtable command union (plan §4.12). The switch is
- * exhaustive: adding a TeamCommand member without a case here (and without the
- * required sub-field checks) fails to compile.
- */
-function isTeamCommand(cmd: unknown): cmd is TeamCommand {
-  if (typeof cmd !== "object" || cmd === null || !("type" in cmd)) return false;
-  const c = cmd as Record<string, unknown>;
-  const type = c.type as TeamCommand["type"];
-  if (typeof c.type !== "string" || !VALID_TEAM_COMMAND_TYPES.has(c.type)) return false;
 
-  // Validate required sub-fields per command type
-  switch (type) {
-    case "create_roundtable":
-      return typeof c.topic === "string";
-    case "get_state":
-    case "get_attention":
-    case "get_open_items":
-    case "get_deliverables":
-    case "get_metrics":
-    case "pause":
-    case "resume":
-    case "request_wrap_up":
-    case "export_markdown":
-    case "get_inbox":
-    case "list_presets":
-      return true;
-    case "get_timeline":
-      return c.filter === undefined || (typeof c.filter === "object" && c.filter !== null);
-    case "post_user_message":
-      return typeof c.to === "string" && typeof c.text === "string";
-    case "set_ordered_mode":
-      return typeof c.on === "boolean";
-    case "stop":
-      return c.wrapUp === undefined || typeof c.wrapUp === "boolean";
-    case "add_seat":
-      return typeof c.config === "object" && c.config !== null;
-    case "remove_seat":
-      return typeof c.seatId === "string" &&
-        (c.requestedBy === "user" || c.requestedBy === "self" || c.requestedBy === "peer");
-    case "update_seat_auth":
-      return typeof c.seatId === "string" &&
-        (c.auth === "read_only" || c.auth === "write" || c.auth === "restricted") &&
-        (c.pathAllowlist === undefined || Array.isArray(c.pathAllowlist));
-    case "wake_seat":
-      return typeof c.seatId === "string";
-    case "mute_thread":
-      return typeof c.threadId === "string" && typeof c.muted === "boolean";
-    case "revise_deliverable":
-      return typeof c.id === "string" && typeof c.markdown === "string" &&
-        (c.expectedRevision === undefined || typeof c.expectedRevision === "number");
-    case "stance_on_deliverable":
-      return typeof c.id === "string" &&
-        (c.stance === "support" || c.stance === "oppose" || c.stance === "conditional") &&
-        (c.seatId === undefined || typeof c.seatId === "string");
-    case "build_handoff":
-      return typeof c.deliverableId === "string" && (c.target === "solo" || c.target === "plan");
-    case "ack_attention":
-      return typeof c.id === "string";
-    case "respond_permission":
-      return typeof c.requestId === "string" && typeof c.approved === "boolean";
-    case "respond_exit":
-      return typeof c.requestId === "string" && typeof c.statement === "string";
-    case "set_settings":
-      return typeof c.settings === "object" && c.settings !== null;
-    case "downgrade_models":
-      return typeof c.model === "string";
-    case "save_preset":
-      return typeof c.name === "string" && Array.isArray(c.seats);
-    case "delete_preset":
-      return typeof c.name === "string";
-    default: {
-      // Compile-time exhaustiveness: a new TeamCommand member without a case
-      // above leaves `type` non-never and fails this assignment.
-      const exhaustive: never = type;
-      void exhaustive;
-      return false;
-    }
-  }
-}
 
-/**
- * Dispatch one roundtable command onto the TeamManager facade (plan §4.12).
- * Plan / AgentTask / RPC commands never come through here.
- */
-async function executeTeamCommand(teamManager: TeamManager, cmd: TeamCommand): Promise<unknown> {
-  switch (cmd.type) {
-    case "create_roundtable":
-      return teamManager.createRoundtable({
-        topic: cmd.topic,
-        name: cmd.name,
-        tier: cmd.tier,
-        seats: cmd.seats,
-        settings: cmd.settings,
-        attachments: cmd.attachments,
-      });
-    case "get_state":
-      return teamManager.getState();
-    case "get_timeline":
-      return teamManager.getTimeline(cmd.filter);
-    case "get_attention":
-      return teamManager.getAttention();
-    case "get_open_items":
-      return teamManager.getOpenItems();
-    case "get_deliverables":
-      return teamManager.getDeliverables();
-    case "get_metrics":
-      return teamManager.getMetrics();
-    case "get_inbox":
-      return teamManager.getInbox(cmd.seatId);
-    case "post_user_message":
-      return teamManager.postUserMessage({
-        to: cmd.to,
-        text: cmd.text,
-        private: cmd.private,
-        interrupt: cmd.interrupt,
-        attachments: cmd.attachments,
-      });
-    case "set_ordered_mode":
-      // H27: only writes settings.orderedMode; RoundtableState.orderedMode is a
-      // read-only projection the facade re-emits with `roundtable_state`.
-      teamManager.setOrderedMode(cmd.on);
-      return null;
-    case "pause":
-      await teamManager.pause();
-      return null;
-    case "resume":
-      teamManager.resume("renderer_resume");
-      return null;
-    case "stop":
-      await teamManager.stop({ wrapUp: cmd.wrapUp });
-      return null;
-    case "add_seat":
-      return teamManager.addSeat(cmd.config);
-    case "remove_seat":
-      await teamManager.removeSeat(cmd.seatId, cmd.requestedBy);
-      return null;
-    case "update_seat_auth":
-      await teamManager.updateSeatAuth(cmd.seatId, cmd.auth, cmd.pathAllowlist);
-      return null;
-    case "wake_seat":
-      await teamManager.wakeSeat(cmd.seatId);
-      return null;
-    case "mute_thread":
-      teamManager.muteThread(cmd.threadId, cmd.muted);
-      return null;
-    case "request_wrap_up":
-      return teamManager.requestWrapUp(cmd.author);
-    case "revise_deliverable":
-      // 用户经 IPC 修订：以 USER_SEAT_ID 记名（用户不是席位，但时间线/交付物
-      // 里用户的固定 id 就是它）。revision 令牌必须是面板打开时读到的值。
-      return teamManager.reviseDeliverable(cmd.id, cmd.markdown, USER_SEAT_ID, cmd.expectedRevision);
-    case "stance_on_deliverable":
-      return teamManager.stanceOnDeliverable(
-        cmd.id,
-        cmd.seatId ?? USER_SEAT_ID,
-        cmd.stance,
-        cmd.reason,
-        cmd.confidence,
-      );
-    case "export_markdown":
-      return teamManager.exportMarkdown();
-    case "build_handoff":
-      return teamManager.buildHandoff(cmd.deliverableId, cmd.target);
-    case "ack_attention":
-      teamManager.ackAttention(cmd.id);
-      return null;
-    case "respond_permission":
-      teamManager.respondPermission(cmd.requestId, cmd.approved, cmd.reason);
-      return null;
-    case "respond_exit":
-      await teamManager.respondExit(cmd.requestId, cmd.statement, cmd.accept);
-      return null;
-    case "set_settings":
-      teamManager.setSettings(cmd.settings);
-      return null;
-    case "downgrade_models":
-      await teamManager.downgradeModels(cmd.model);
-      return null;
-    case "list_presets":
-      return teamManager.listPresets();
-    case "save_preset":
-      await teamManager.savePreset(cmd.name, cmd.seats);
-      return null;
-    case "delete_preset":
-      await teamManager.deletePreset(cmd.name);
-      return null;
-    default: {
-      // Compile-time exhaustiveness: a new TeamCommand member without a case
-      // above leaves `cmd` non-never and fails this assignment.
-      const exhaustive: never = cmd;
-      throw new Error(`Unknown team command type: ${JSON.stringify(exhaustive)}`);
-    }
-  }
-}
 
-// Re-export the pure plan/agent-task IPC adapters (see ipc-plan-adapters.ts /
-// ipc-agent-task-adapters.ts) so callers that import the registration
-// functions, event-forwarding subscriptions or adapter types from
-// ipc-handlers keep working.
-export {
-  registerPlanIpcHandlers,
-  resyncPlanEventForwarding,
-  subscribePlanEventForwarding,
-  type IpcMainLike,
-  type WebContentsLike,
-} from "./ipc-plan-adapters.js";
-
-export { executePlanCommand, isPlanCommand } from "@earendil-works/pix-runtime/plan/plan-command.js";
-
-export {
-  executeAgentTaskCommand,
-  isAgentTaskCommand,
-  registerAgentTaskIpcHandlers,
-  subscribeAgentTaskEventForwarding,
-} from "./ipc-agent-task-adapters.js";
-
-export {
-  executeWorkflowCommand,
-  registerWorkflowIpcHandlers,
-  resyncWorkflowEventForwarding,
-  subscribeWorkflowEventForwarding,
-} from "./ipc-workflow-adapters.js";
 
 export {
   executeTodoCommand,

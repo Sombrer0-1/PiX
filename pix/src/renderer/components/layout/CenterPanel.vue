@@ -942,8 +942,38 @@ function removeAttachment(path: string): void {
 async function pickFiles(): Promise<void> {
   try {
     const paths = await window.pixApi.selectChatFiles();
-    addAttachmentPaths(paths);
-    textareaRef.value?.focus();
+    if (paths.length > 0) {
+      addAttachmentPaths(paths);
+      textareaRef.value?.focus();
+      return;
+    }
+    // Browser fallback: <input type=file> + upload to backend.
+    const input = document.createElement("input");
+    input.type = "file";
+    input.multiple = true;
+    input.onchange = () => {
+      void (async () => {
+        const files = Array.from(input.files ?? []);
+        const uploaded: string[] = [];
+        const upload = (window.pixApi as { uploadAttachment?: (f: File) => Promise<string> }).uploadAttachment;
+        for (const file of files) {
+          if (file.type.startsWith("image/")) {
+            await addImageFiles([file]);
+            continue;
+          }
+          if (upload) {
+            try {
+              uploaded.push(await upload(file));
+            } catch (err) {
+              console.error("[CenterPanel] upload failed", err);
+            }
+          }
+        }
+        if (uploaded.length > 0) addAttachmentPaths(uploaded);
+        textareaRef.value?.focus();
+      })();
+    };
+    input.click();
   } catch (err) {
     console.error("[CenterPanel] Select files failed:", err);
   }
@@ -1022,12 +1052,27 @@ function handleDrop(e: DragEvent): void {
   const imageFiles = files.filter((file) => file.type.startsWith("image/"));
   const nonImageFiles = files.filter((file) => !file.type.startsWith("image/"));
 
-  // Handle non-image files via file paths
+  // Handle non-image files: upload to backend (web) or use desktop paths.
   if (nonImageFiles.length > 0) {
-    const paths = nonImageFiles
-      .map((file) => window.pixApi.getPathForFile(file))
-      .filter((path) => path.length > 0);
-    addAttachmentPaths(paths);
+    void (async () => {
+      const paths: string[] = [];
+      for (const file of nonImageFiles) {
+        const direct = window.pixApi.getPathForFile(file);
+        if (direct) {
+          paths.push(direct);
+          continue;
+        }
+        const upload = (window.pixApi as { uploadAttachment?: (f: File) => Promise<string> }).uploadAttachment;
+        if (upload) {
+          try {
+            paths.push(await upload(file));
+          } catch (err) {
+            console.error("[CenterPanel] upload failed", err);
+          }
+        }
+      }
+      if (paths.length > 0) addAttachmentPaths(paths);
+    })();
   }
 
   // Handle image files via base64

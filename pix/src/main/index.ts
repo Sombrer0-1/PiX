@@ -1,83 +1,49 @@
 /**
- * PiX backend entry (Node)
+ * PiX backend entry (Node / web)
  *
- * Former Electron main process. Starts SessionBridge, settings, IPC handlers
- * and related services without a desktop window. Event forwarding targets a
- * headless window stub until an HTTP/WebSocket transport is wired.
+ * Headless single-agent backend: SessionBridge + settings + HTTP/WebSocket.
+ * Team / workflow IPC / computer-use / WSL / Electron shell are removed.
  */
 
 import { dirname, join } from "path";
 import { fileURLToPath } from "url";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { createPixProcessRuntime, type PixProcessRuntime } from "@earendil-works/pix-runtime";
 import { registerIpcHandlers, setupEventForwarding, teardownEventForwarding } from "./ipc-handlers.js";
 import { SessionBridge } from "./session-bridge.js";
 import { SettingsStore } from "./settings-store.js";
-import { TeamManager } from "./team-manager.js";
 import { ProductEventCollector } from "./product-event-collector.js";
-import type { AgentTaskService } from "@earendil-works/pix-runtime/agent-task/agent-task-service.js";
-import { setRestoreGate } from "./ipc-agent-task-adapters.js";
-import { ComputerUseService } from "./computer-use/computer-use-service.js";
-import { createHeadlessWindow, getAppVersion, ipcMain, openExternal, type WindowLike } from "./host.js";
+import { createBroadcastWindow, getAppVersion, ipcMain, type BroadcastWindow } from "./host.js";
+import { startHttpTransport, type HttpTransport } from "./http-server.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
-void __dirname;
 
-let activeWin: WindowLike | null = null;
+let activeWin: BroadcastWindow | null = null;
 let singleSessionBridge: SessionBridge | null = null;
-let teamLeaderSessionBridge: SessionBridge | null = null;
 let settingsStore: SettingsStore;
-let teamManager: TeamManager | null = null;
 let productEventCollector: ProductEventCollector | null = null;
-let runtime: PixProcessRuntime | null = null;
-let agentTaskService: AgentTaskService | null = null;
-let computerUseService: ComputerUseService | null = null;
+let httpTransport: HttpTransport | null = null;
 let started = false;
 
 export interface PixBackend {
   settingsStore: SettingsStore;
   ipcMain: typeof ipcMain;
+  url: string;
   dispose: () => Promise<void>;
 }
 
 async function cleanup(): Promise<void> {
   teardownEventForwarding();
 
-  if (agentTaskService) {
+  if (httpTransport) {
     try {
-      await agentTaskService.prepareShutdown();
+      await httpTransport.close();
     } catch (err) {
-      console.error("[main] Error during agent task prepareShutdown:", err);
+      console.error("[main] Error closing HTTP transport:", err);
     }
-    try {
-      await agentTaskService.dispose("app_shutdown");
-    } catch (err) {
-      console.error("[main] Error during agent task service cleanup:", err);
-    }
+    httpTransport = null;
   }
-  if (teamManager) {
-    try {
-      await teamManager.dispose();
-    } catch (err) {
-      console.error("[main] Error during team manager cleanup:", err);
-    }
-  }
-  if (computerUseService) {
-    try {
-      await computerUseService.dispose();
-    } catch (err) {
-      console.error("[main] Error during computer use cleanup:", err);
-    }
-  }
-  if (teamLeaderSessionBridge) {
-    try {
-      teamLeaderSessionBridge.markAppShuttingDown();
-      await teamLeaderSessionBridge.dispose();
-    } catch (err) {
-      console.error("[main] Error during team leader session cleanup:", err);
-    }
-  }
+
   if (singleSessionBridge) {
     try {
       singleSessionBridge.markAppShuttingDown();
@@ -85,12 +51,9 @@ async function cleanup(): Promise<void> {
     } catch (err) {
       console.error("[main] Error during single session cleanup:", err);
     }
+    singleSessionBridge = null;
   }
-  try {
-    await runtime?.close({ desktop: true });
-  } catch (err) {
-    console.error("[main] Error during MCP connection cleanup:", err);
-  }
+
   if (productEventCollector) {
     try {
       await productEventCollector.flushLog();
@@ -98,10 +61,15 @@ async function cleanup(): Promise<void> {
       console.error("[main] Error during product event flush:", err);
     }
   }
+
+  if (activeWin && !activeWin.isDestroyed()) {
+    activeWin.close();
+  }
+  activeWin = null;
 }
 
 /**
- * Start the PiX backend in-process (no Electron window).
+ * Start the PiX backend (single agent + HTTP/WebSocket).
  * Safe to call once per process.
  */
 export async function startPixBackend(): Promise<PixBackend> {
@@ -127,122 +95,44 @@ export async function startPixBackend(): Promise<PixBackend> {
     throw err;
   }
 
-  let restorePromise: Promise<unknown>;
-  try {
-    const agentDir = getAgentDir();
-    runtime = createPixProcessRuntime({
-      taskDir: join(agentDir, "agent-tasks"),
-      workflowCacheDir: join(agentDir, "workflow-cache"),
-      settings: {
-        getAgentTaskMaxConcurrent: () => settingsStore.get("agentTaskMaxConcurrent"),
-        getAgentTaskAutoBackgroundMs: () => settingsStore.get("autoBackgroundMs"),
-      },
-      recordProductEvent: (event) => productEventCollector?.record(event),
-    });
-    agentTaskService = runtime.taskService;
-    restorePromise = agentTaskService.restoreAll();
-  } catch (err) {
-    console.error("[main] AgentTaskService FAILED:", err);
-    throw err;
-  }
-  const whenRestored = restorePromise.catch(() => {});
-  setRestoreGate(whenRestored);
-
-  // Computer-use keeps its injectable desktop hooks; without Electron they are omitted.
-  try {
-    computerUseService = new ComputerUseService({
-      agentDir: getAgentDir(),
-      initialSettings: settingsStore.getAll().computerUse,
-      appVersion: getAppVersion(),
-      electron: {
-        registerShortcut: () => false,
-        unregisterShortcut: () => {},
-        surface: {
-          getPixPids: () => [process.pid],
-          isPixFocused: () => false,
-        },
-        openExternal: async (url) => {
-          await openExternal(url);
-        },
-      },
-    });
-  } catch (err) {
-    console.error("[main] ComputerUseService FAILED:", err);
-    computerUseService = null;
-  }
-
   try {
     singleSessionBridge = new SessionBridge({
       role: "single",
       productEventCollector: productEventCollector ?? undefined,
-      agentTaskService: agentTaskService ?? undefined,
-      workflowCacheDir: runtime.workflowCacheDir,
-      computerUseService: computerUseService ?? undefined,
+      // No agent-task / workflow / computer-use services in the lite host.
+      workflowCacheDir: join(getAgentDir(), "workflow-cache"),
     });
   } catch (err) {
     console.error("[main] Single SessionBridge FAILED:", err);
-    setRestoreGate(Promise.resolve());
     throw err;
   }
 
-  try {
-    teamManager = new TeamManager();
-  } catch (err) {
-    console.error("[main] TeamManager FAILED:", err);
-    setRestoreGate(Promise.resolve());
-    throw err;
-  }
+  activeWin = createBroadcastWindow();
 
-  try {
-    teamLeaderSessionBridge = new SessionBridge({ role: "team-leader", teamManager: teamManager ?? undefined });
-  } catch (err) {
-    console.error("[main] Team leader SessionBridge FAILED:", err);
-    setRestoreGate(Promise.resolve());
-    throw err;
-  }
+  registerIpcHandlers(activeWin, singleSessionBridge, settingsStore);
+  setupEventForwarding(() => activeWin, singleSessionBridge);
 
-  activeWin = createHeadlessWindow();
+  const agentDir = getAgentDir();
+  const port = Number(process.env.PIX_PORT || 8787);
+  const host = process.env.PIX_HOST || "127.0.0.1";
+  const rendererDist = process.env.PIX_SERVE_RENDERER === "1"
+    ? join(__dirname, "../../renderer")
+    : undefined;
 
-  if (computerUseService) {
-    computerUseService.init().catch((err: unknown) => {
-      console.warn("[main] ComputerUseService init failed:", err);
-    });
-  }
+  httpTransport = await startHttpTransport({
+    port,
+    host,
+    win: activeWin,
+    uploadsDir: join(agentDir, "uploads"),
+    rendererDist,
+  });
 
-  if (activeWin && singleSessionBridge && teamLeaderSessionBridge && teamManager && agentTaskService) {
-    registerIpcHandlers(
-      activeWin,
-      singleSessionBridge,
-      teamLeaderSessionBridge,
-      settingsStore,
-      teamManager,
-      agentTaskService,
-      computerUseService ?? undefined,
-    );
-    setupEventForwarding(
-      () => activeWin,
-      singleSessionBridge,
-      teamLeaderSessionBridge,
-      teamManager,
-      agentTaskService,
-      computerUseService ?? undefined,
-    );
-  } else {
-    setRestoreGate(Promise.resolve());
-  }
-
-  try {
-    await restorePromise;
-  } catch (err) {
-    console.error("[main] AgentTaskService FAILED:", err);
-    throw err;
-  }
-
-  console.log("[main] PiX backend started (headless, no Electron shell)");
+  console.log("[main] PiX lite backend started at", httpTransport.url, "(app", getAppVersion() + ")");
 
   return {
     settingsStore,
     ipcMain,
+    url: httpTransport.url,
     dispose: async () => {
       await cleanup();
       started = false;
@@ -250,7 +140,7 @@ export async function startPixBackend(): Promise<PixBackend> {
   };
 }
 
-// Allow `node dist/main/main/index.js` to boot the backend for smoke checks.
+// Allow `node dist/main/main/index.js` to boot the backend.
 const isDirectRun = process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1];
 if (isDirectRun) {
   startPixBackend().catch(async (error: unknown) => {

@@ -297,40 +297,9 @@ function subscribeToModeEvents(): void {
     });
 }
 
-async function attachTeamRuntimeIfNeeded(location: ProjectLocation): Promise<boolean> {
-  // projectStore.currentProject is a Vue reactive proxy; strip reactivity
-  // before it crosses the contextBridge/IPC boundary.
-  const target = toPlain(location);
-  // A team leader still running from a previous process (e.g. the app crashed
-  // and reopened) is always re-attached: the team is live and must resume in
-  // team mode regardless of the persisted preference.
-  if (await window.pixApi.isTeamLeaderRunning()) {
-    const attached = await teamLeaderRpc.attachToRunningTeamSession();
-    if (attached) {
-      teamStore.teamMode = true;
-      return true;
-    }
-  }
-
-  // Otherwise restore team mode only when the user last chose team mode for
-  // this workspace. The team snapshot alone must not force team mode: a
-  // snapshot is deliberately preserved when switching to solo (so the user can
-  // resume the team later), but restoring purely on its existence caused the
-  // workspace to jump back to team mode on every remount - including after a
-  // visit to settings - discarding the user's solo choice.
-  const lastMode = await window.pixApi.getWorkspaceMode(target);
-  if (lastMode !== "team") return false;
-  if (!(await window.pixApi.hasTeamSnapshot(target))) return false;
-  const started = await teamStore.toggleTeamMode(target);
-  if (!started) {
-    // toggleTeamMode stores the concrete error in teamStore.lastError, which
-    // has no visible surface while still in solo mode (TeamDashboard is not
-    // mounted). Keep the distro/path diagnostic visible on the workspace.
-    startupError.value = teamStore.lastError || "启动团队运行环境失败";
-    return false;
-  }
-  startupError.value = null;
-  return true;
+async function attachTeamRuntimeIfNeeded(_location: ProjectLocation): Promise<boolean> {
+  // Team mode removed in lite build.
+  return false;
 }
 
 /** Re-attempt a failed team runtime startup from the error banner. */

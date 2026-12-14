@@ -490,82 +490,13 @@ export const useTeamStore = defineStore("team", () => {
   }
 
   /** Switch the workspace between the single and team runtimes (mutually exclusive). */
-  async function toggleTeamMode(location?: ProjectLocation): Promise<boolean> {
-    if (isLoading.value) return false;
-    if (!location) {
-      lastError.value = "切换模式前需要先打开项目目录";
-      return false;
-    }
-
-    // projectStore.currentProject is a Vue reactive proxy; strip reactivity
-    // before the location crosses the contextBridge/IPC boundary.
-    const target = toPlain(location);
-
-    isLoading.value = true;
-    lastError.value = null;
-    try {
-      if (teamMode.value) {
-        await stopHostRuntime();
-        const started = await singleRpc.startRuntime(target);
-        if (!started) {
-          lastError.value = singleRpc.lastError.value || "启动单人运行环境失败";
-          // Solo failed to start; restore the team runtime so the workspace is
-          // not left with both runtimes down while the UI still shows team mode.
-          const restored = await startHostRuntime(target);
-          if (!restored) {
-            lastError.value = `${lastError.value}\n恢复团队运行环境也失败：${teamLeaderRpc.lastError.value || "未知错误"}`;
-            teamMode.value = false;
-          }
-          return false;
-        }
-        // FR-13：切到单人必须写回 mode.json，否则下一次挂载 / 重启时
-        // `getWorkspaceMode() === "team" && hasTeamSnapshot()` 会把用户重新拉回团队。
-        void window.pixApi.setWorkspaceMode(target, "solo");
-        focusedSeatId.value = null;
-        return true;
-      }
-
-      const started = await startHostRuntime(target);
-      if (!started) {
-        // start-team-runtime stops the single runtime before starting the team
-        // runtime, so restore ordinary mode if Team startup fails.
-        const restored = await singleRpc.startRuntime(target);
-        if (!restored) {
-          lastError.value = `${lastError.value}\n恢复单人运行环境也失败：${singleRpc.lastError.value || "未知错误"}`;
-        }
-        return false;
-      }
-      return true;
-    } catch (err) {
-      lastError.value = err instanceof Error ? err.message : String(err);
-      return false;
-    } finally {
-      isLoading.value = false;
-    }
+  async function toggleTeamMode(_location?: ProjectLocation): Promise<boolean> {
+    lastError.value = "团队功能已从此精简版移除";
+    teamMode.value = false;
+    return false;
   }
 
-  // If the team runtime exits while team mode is on (e.g. it crashed while the
-  // user was on another page and CenterPanel's watcher had been disposed with
-  // the component), recover to a functional solo workspace from the singleton
-  // store. The isLoading guard prevents a double switch when CenterPanel's
-  // watcher fires at the same time, and blocks this callback during a normal
-  // team→solo toggle (whose stopTeamRuntime flips piStatus to "stopped" while
-  // teamMode is still true). Only an unsolicited exit triggers recovery.
-  watch(teamLeaderRpc.piStatus, (status) => {
-    if (status !== "stopped" || !teamMode.value || isLoading.value) return;
-    const location = projectStore.currentProject;
-    if (location) {
-      void toggleTeamMode(location);
-    } else {
-      teamMode.value = false;
-    }
-  });
-
-  // ==========================================================================
-  // Discussion commands (state comes back through events)
-  // ==========================================================================
-
-  async function createRoundtable(input: {
+async function createRoundtable(input: {
     topic: string;
     name?: string;
     tier?: RoundtableTier;
