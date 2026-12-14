@@ -30,6 +30,68 @@ body {
   height: 100%;
 }
 
+/* The workspace owns its scrollable panes. Keep them inside the live viewport. */
+#app .v-application__wrap {
+  height: 100vh;
+  height: 100dvh;
+  min-height: 0;
+}
+
+.pix-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  color: #1d483c;
+  font-size: 24px;
+  line-height: 1;
+  letter-spacing: -.8px;
+  font-weight: 700;
+}
+
+.pix-brand small {
+  font-size: .82em;
+  font-weight: 500;
+  letter-spacing: -.4px;
+  color: #527267;
+}
+
+.connecting {
+  display: grid;
+  justify-items: center;
+  align-content: center;
+  height: 100%;
+  gap: 16px;
+  font-size: 17px;
+}
+
+.connecting button {
+  min-height: 44px;
+  color: var(--pix-accent);
+  text-decoration: underline;
+}
+
+.writing-room, .home-page, .settings-page {
+  color: var(--pix-text-primary);
+}
+
+.writing-room button, .home-page button, .settings-page button {
+  transition: background-color .15s, color .15s, border-color .15s, box-shadow .15s;
+  touch-action: manipulation;
+}
+
+.writing-room .mdi, .settings-page i.mdi:not(.v-icon), .home-page .mdi {
+  font-size: 21px;
+  line-height: 1;
+  flex: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .writing-room *, .home-page *, .settings-page * {
+    animation-duration: 0s !important;
+    transition-duration: 0s !important;
+  }
+}
+
 /* ── Vuetify font override ── */
 .v-application {
   font-family: var(--pix-font-ui) !important;
@@ -208,7 +270,7 @@ textarea::placeholder {
 }
 
 .v-list-item__title {
-  font-size: var(--pix-text-sm);
+  font-size: 16px;
 }
 
 .v-divider {
@@ -252,4 +314,11 @@ textarea::placeholder {
   border-top-color: var(--pix-accent);
   border-radius: 50%;
   animation: pix-spin 0.6s linear infinite;
+}
+
+/* 写作正文。18px、行高 1.6；焦点仍用上方 :focus-visible。 */
+.writing-room {
+  font-size: var(--pix-text-lg);
+  line-height: var(--pix-leading-base);
+  min-width: 0;
 }

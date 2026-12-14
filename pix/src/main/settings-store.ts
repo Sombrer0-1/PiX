@@ -5,12 +5,13 @@
  * Replaces the former electron-store backend; file name stays pix-settings.json.
  */
 
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "fs";
 import { homedir } from "os";
 import { join } from "path";
 import type {
   GuiSettings,
   ProjectInfo,
+  ThinkingLevel,
 } from "../shared/types.js";
 
 const SCHEMA_VERSION = 4;
@@ -70,9 +71,20 @@ function migrateProjectInfo(entry: unknown): ProjectInfo | null {
   };
 }
 
+const THINKING_LEVELS = new Set<ThinkingLevel>(["off", "minimal", "low", "medium", "high", "xhigh"]);
+
+export interface WebGuiChanges {
+  defaultProvider?: string | null;
+  defaultModel?: string | null;
+  defaultThinkingLevel?: ThinkingLevel;
+  defaultAcp?: boolean;
+  takeHerEyes?: NonNullable<GuiSettings["takeHerEyes"]>;
+}
+
 class JsonSettingsBackend {
   private readonly filePath: string;
   private data: Partial<GuiSettings>;
+  private unreadable = false;
 
   constructor(cwd: string) {
     mkdirSync(cwd, { recursive: true });
@@ -84,15 +96,53 @@ class JsonSettingsBackend {
     if (!existsSync(this.filePath)) return {};
     try {
       const raw = JSON.parse(readFileSync(this.filePath, "utf8")) as unknown;
-      if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+        this.unreadable = true;
+        return {};
+      }
       return raw as Partial<GuiSettings>;
     } catch {
+      this.unreadable = true;
       return {};
     }
   }
 
   private flush(): void {
-    writeFileSync(this.filePath, `${JSON.stringify(this.data, null, 2)}\n`, "utf8");
+    if (this.unreadable) {
+      throw new Error("设置文件无法读取，已停止写入");
+    }
+    const tmpPath = `${this.filePath}.tmp`;
+    writeFileSync(tmpPath, `${JSON.stringify(this.data, null, 2)}\n`, "utf8");
+    try {
+      renameSync(tmpPath, this.filePath);
+    } catch (err) {
+      try {
+        unlinkSync(tmpPath);
+      } catch {
+        // 临时文件清不掉时，原文件仍在。
+      }
+      throw err;
+    }
+  }
+
+  private commit(mutate: (data: Partial<GuiSettings>) => void): void {
+    if (this.unreadable) {
+      throw new Error("设置文件无法读取，已停止写入");
+    }
+    const previous = this.data;
+    const next: Partial<GuiSettings> = { ...previous };
+    mutate(next);
+    this.data = next;
+    try {
+      this.flush();
+    } catch (err) {
+      this.data = previous;
+      throw err;
+    }
+  }
+
+  get readable(): boolean {
+    return !this.unreadable;
   }
 
   get store(): Partial<GuiSettings> {
@@ -107,13 +157,37 @@ class JsonSettingsBackend {
   }
 
   set<K extends keyof GuiSettings>(key: K, value: GuiSettings[K]): void {
-    this.data[key] = value;
-    this.flush();
+    this.commit((data) => {
+      data[key] = value;
+    });
   }
 
   delete<K extends keyof GuiSettings>(key: K): void {
-    delete this.data[key];
-    this.flush();
+    this.commit((data) => {
+      delete data[key];
+    });
+  }
+
+  mergeWeb(changes: WebGuiChanges): void {
+    this.commit((data) => {
+      if (Object.hasOwn(changes, "defaultProvider")) {
+        if (changes.defaultProvider === null || changes.defaultProvider === undefined) delete data.defaultProvider;
+        else data.defaultProvider = changes.defaultProvider;
+      }
+      if (Object.hasOwn(changes, "defaultModel")) {
+        if (changes.defaultModel === null || changes.defaultModel === undefined) delete data.defaultModel;
+        else data.defaultModel = changes.defaultModel;
+      }
+      if (Object.hasOwn(changes, "defaultThinkingLevel") && changes.defaultThinkingLevel && THINKING_LEVELS.has(changes.defaultThinkingLevel)) {
+        data.defaultThinkingLevel = changes.defaultThinkingLevel;
+      }
+      if (Object.hasOwn(changes, "defaultAcp") && typeof changes.defaultAcp === "boolean") {
+        data.defaultAcp = changes.defaultAcp;
+      }
+      if (Object.hasOwn(changes, "takeHerEyes") && changes.takeHerEyes) {
+        data.takeHerEyes = changes.takeHerEyes;
+      }
+    });
   }
 }
 
@@ -145,6 +219,7 @@ export class SettingsStore {
    * 5. schemaVersion is stamped to 4.
    */
   private migrate(): void {
+    if (!this.store.readable) return;
     const version = this.store.get("schemaVersion");
     if (version === SCHEMA_VERSION) return;
 
@@ -174,9 +249,40 @@ export class SettingsStore {
   }
 
   getAll(): GuiSettings {
-    this.pruneMissingRecentProjects();
+    if (this.store.readable) this.pruneMissingRecentProjects();
     const all = { ...defaultSettings, ...this.store.store } as GuiSettings;
     return all;
+  }
+
+  webDefaults(): GuiSettings {
+    return { ...defaultSettings, ...this.store.store, recentProjects: [] };
+  }
+
+  readWebGui(): {
+    defaultProvider: string | null;
+    defaultModel: string | null;
+    defaultThinkingLevel: ThinkingLevel;
+    defaultAcp: boolean;
+    takeHerEyes: NonNullable<GuiSettings["takeHerEyes"]>;
+  } {
+    if (!this.store.readable) {
+      throw new Error("设置文件无法读取，已停止写入");
+    }
+    const provider = this.get("defaultProvider");
+    const model = this.get("defaultModel");
+    const level = this.get("defaultThinkingLevel");
+    const eyes = this.get("takeHerEyes");
+    return {
+      defaultProvider: typeof provider === "string" ? provider : null,
+      defaultModel: typeof model === "string" ? model : null,
+      defaultThinkingLevel: level && THINKING_LEVELS.has(level) ? level : "xhigh",
+      defaultAcp: this.get("defaultAcp") === true,
+      takeHerEyes: eyes && typeof eyes.enabled === "boolean" ? eyes : { enabled: false },
+    };
+  }
+
+  mergeWebPreferences(changes: WebGuiChanges): void {
+    this.store.mergeWeb(changes);
   }
 
   get<K extends keyof GuiSettings>(key: K): GuiSettings[K] {

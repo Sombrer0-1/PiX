@@ -5,10 +5,6 @@ import type {
   ClipboardImage,
   ExecutionEnvironmentInfo,
   GuiSettings,
-  McpConfigInfo,
-  McpResourceContent,
-  McpResourceInfo,
-  McpServerInfo,
   ModelInfo,
   RequestUserInputRequest,
   ResourceStatus,
@@ -46,10 +42,6 @@ export interface RpcTransport {
   onUserInputRequest: (callback: (request: RequestUserInputRequest) => void) => () => void;
   getBackgroundTasks: () => Promise<Array<{ taskId: string; command: string; pid?: number; startedAt: number; status: string }>>;
   stopBackgroundTask: (taskId: string) => Promise<{ found: boolean }>;
-  mcpGetServers: () => Promise<McpServerInfo[]>;
-  mcpGetConfig: () => Promise<McpConfigInfo>;
-  mcpListResources: (serverName?: string) => Promise<McpResourceInfo[]>;
-  mcpReadResource: (serverName: string | undefined, uri: string) => Promise<McpResourceContent>;
   setGuiSettings: (settings: Partial<GuiSettings>) => Promise<{ success: boolean }>;
   /** Execution environment of the active runtime. */
   getExecutionEnvironment: () => Promise<ExecutionEnvironmentInfo | null>;
@@ -76,10 +68,6 @@ function createSingleTransport(): RpcTransport {
     onUserInputRequest: (callback) => api().onUserInputRequest(callback),
     getBackgroundTasks: () => api().getBackgroundTasks(),
     stopBackgroundTask: (taskId: string) => api().stopBackgroundTask(taskId),
-    mcpGetServers: () => api().mcpGetServers(),
-    mcpGetConfig: () => api().mcpGetConfig(),
-    mcpListResources: (serverName?: string) => api().mcpListResources(serverName),
-    mcpReadResource: (serverName: string | undefined, uri: string) => api().mcpReadResource(serverName, uri),
     setGuiSettings: (settings) => api().setSettings(settings),
     getExecutionEnvironment: () => api().getExecutionEnvironment(),
   };
@@ -593,10 +581,6 @@ export function createRpcClient(transport: RpcTransport, label: string) {
     isConnected: computed(() => piStatus.value === "running"),
     getBackgroundTasks: transport.getBackgroundTasks,
     stopBackgroundTask: transport.stopBackgroundTask,
-    mcpGetServers: transport.mcpGetServers,
-    mcpGetConfig: transport.mcpGetConfig,
-    mcpListResources: transport.mcpListResources,
-    mcpReadResource: transport.mcpReadResource,
     startRuntime,
     attachToRunningSession,
     stopRuntime,

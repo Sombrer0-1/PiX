@@ -19,11 +19,11 @@ defineProps<{ title: string; description?: string; controlId?: string; wide?: bo
   align-items: center;
   justify-content: space-between;
   gap: 32px;
-  min-height: 70px;
-  padding: 13px 0;
+  min-height: 80px;
+  padding: 17px 0;
 }
 .setting-row + .setting-row {
-  border-top: 1px solid #e9ebf0;
+  border-top: 1px solid var(--pix-border-light);
 }
 .setting-copy {
   flex: 1;
@@ -31,14 +31,14 @@ defineProps<{ title: string; description?: string; controlId?: string; wide?: bo
 }
 .setting-title {
   display: block;
-  font-size: 14px;
-  font-weight: 550;
+  font-size: 16px;
+  font-weight: 600;
   color: var(--pix-text-primary);
 }
 .setting-description {
   margin-top: 4px;
-  color: #747b87;
-  font-size: 12.5px;
+  color: var(--pix-text-muted);
+  font-size: 15px;
   line-height: 1.6;
   overflow-wrap: anywhere;
 }
@@ -59,14 +59,14 @@ defineProps<{ title: string; description?: string; controlId?: string; wide?: bo
   font-size: 13px;
 }
 .setting-control :deep(.v-field) {
-  font-size: 13px;
-  --v-input-control-height: 34px;
+  font-size: 16px;
+  --v-input-control-height: 44px;
   --v-field-padding-top: 0px;
   --v-field-padding-bottom: 0px;
   border-radius: 7px;
 }
 .setting-control :deep(.v-field__input) {
-  min-height: 34px;
+  min-height: 44px;
   padding-top: 5px;
   padding-bottom: 5px;
 }
@@ -75,7 +75,7 @@ defineProps<{ title: string; description?: string; controlId?: string; wide?: bo
 }
 .setting-control :deep(.v-switch .v-selection-control) {
   justify-content: flex-end;
-  min-height: 34px;
+  min-height: 44px;
 }
 .setting-control :deep(.v-switch .v-label) {
   display: none;
@@ -106,7 +106,7 @@ defineProps<{ title: string; description?: string; controlId?: string; wide?: bo
   padding: 4px 0 0;
   min-height: 0;
 }
-@media (max-width: 760px) {
+@media (max-width: 980px) {
   .setting-row {
     gap: 12px;
     flex-wrap: wrap;
@@ -117,7 +117,8 @@ defineProps<{ title: string; description?: string; controlId?: string; wide?: bo
   .setting-control {
     margin-left: auto;
     max-width: 100%;
-    width: 200px;
+    width: 100%;
+    flex-basis: 100%;
   }
   .setting-control.wide {
     flex-basis: 100%;
@@ -128,6 +129,7 @@ defineProps<{ title: string; description?: string; controlId?: string; wide?: bo
   }
   .setting-row:has(.v-switch) .setting-control {
     width: 44px;
+    flex-basis: 44px;
   }
   .setting-row:has(.v-switch) .setting-copy {
     flex-basis: auto;

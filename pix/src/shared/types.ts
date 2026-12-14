@@ -349,37 +349,6 @@ export interface ResourceStatus {
 }
 
 // ============================================================================
-// MCP Types
-// ============================================================================
-
-export interface McpServerInfo {
-  name: string;
-  status: "disconnected" | "connecting" | "connected" | "failed";
-  error?: string;
-  toolCount: number;
-  tools: string[];
-  transport: "stdio" | "http" | "sse";
-  required: boolean;
-  stderr?: string;
-}
-
-export interface McpConfigInfo {
-  configPaths: string[];
-  errors: string[];
-}
-
-export interface McpResourceInfo {
-  server: string;
-  resources: unknown[];
-}
-
-export interface McpResourceContent {
-  server: string;
-  contents: unknown[];
-  errors?: string[];
-}
-
-// ============================================================================
 // Pi Settings Type (mirrors Settings from pi SDK settings-manager)
 // ============================================================================
 

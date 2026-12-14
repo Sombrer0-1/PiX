@@ -1,10 +1,12 @@
-import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeFileSync } from "fs";
+import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeFileSync } from "fs";
 import { homedir } from "os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "path";
 import { lockSync } from "proper-lockfile";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import {
 	completeSimple,
+	getModels,
+	getProviders,
 	getSupportedThinkingLevels,
 	type Api,
 	type Context,
@@ -28,14 +30,19 @@ import {
 	AuthStorage,
 	ModelRegistry,
 	getAgentDir,
+	ACP_TOOL_NAMES,
+	CURRENT_SESSION_VERSION,
+	inspectToolExecution,
+	type HostToolPolicyInput,
+	type ToolPolicyDecision,
 } from "@earendil-works/pi-coding-agent";
 import { btwValidateQuestion, type BtwAskResult } from "../shared/types.js";
 import { createSideQuestionCoordinator, type SideQuestionCoordinator } from "./btw/side-question.js";
 import {
 	createSoloSession,
-	McpAdapter,
 	setSessionAcp,
 	type SoloSession,
+	type SoloSessionOptions,
 } from "@earendil-works/pix-runtime";
 import type { PlanController, PlanTaskLinkHydration } from "@earendil-works/pix-runtime/plan/plan-controller.js";
 import type { TodoController } from "@earendil-works/pix-runtime/todo/todo-controller.js";
@@ -51,10 +58,6 @@ import type {
 	ClipboardImage,
 	ExecutionEnvironmentInfo,
 	GuiSettings,
-	McpConfigInfo,
-	McpResourceContent,
-	McpResourceInfo,
-	McpServerInfo,
 	ModelInfo,
 	ProjectLocation,
 	RequestUserInputDismissal,
@@ -72,9 +75,13 @@ import type {
 	ChatMessageAttachment,
 	SessionInfo,
 } from "../shared/types.js";
-import { type CustomApi, type CustomProviderConfig, SENTINEL, type FetchProviderModelsResult } from "../shared/custom-providers.js";
-import { fetchProviderModels, resolveApiKeyForProbe } from "./providers/fetch-models.js";
+import { type CustomApi, type CustomModelConfig, type CustomProviderConfig, SENTINEL, type FetchProviderModelsResult } from "../shared/custom-providers.js";
+import type { Preferences } from "../shared/web-api.js";
+import { fetchProviderModels, ProviderModelsError } from "./providers/fetch-models.js";
 import { processChatFiles } from "./chat-files.js";
+import { WebFault, WEB_BUILTIN_TOOLS, type PreparedInput, type WebSessionOptions } from "./web-contracts.js";
+import { writingPrompt } from "./writing-prompt.js";
+import { branchFromEntries, loadSessionDocument } from "./web-history.js";
 
 interface ExitPayload {
 	code: number | null;
@@ -111,9 +118,11 @@ type PiSettingApplyResult = {
 export interface SessionBridgeOptions {
 	/** App-level anonymous product-event collector (1.4.0); injected by index.ts. */
 	productEventCollector?: ProductEventCollector;
-	/** Optional mock provider extension (PIX_MOCK / empty auth). */
+	/** Optional mock provider extension. Enabled only when the host passes PIX_MOCK=1. */
 	mockExtensionFactory?: ExtensionFactory;
 	mockModel?: { provider: string; modelId: string };
+	/** Production web host passes this. Desktop and existing tests omit it. */
+	web?: WebSessionOptions;
 }
 
 const TAKE_HER_EYES_TIMEOUT_MS = 45_000;
@@ -173,7 +182,7 @@ type BackgroundSessionState = "running" | "waiting_input";
 
 /**
  * Stage B (§4.2): a busy session detached on switch/new/fork. Owns the live
- * runtime (session/generation/MCP) plus the bridge fields migrated off the
+ * runtime (session/generation) plus the bridge fields migrated off the
  * active slot at detach (invariant I1: the map never contains the active
  * session; I2: no per-session mutable state stays on the bridge unkeyed).
  */
@@ -183,7 +192,6 @@ interface BackgroundLiveSession {
 	readonly session: AgentSession;
 	readonly sessionManager: SessionManager;
 	readonly generation: RuntimeGeneration;
-	readonly mcpAdapter: McpAdapter | null;
 	/** D5 state-tracking subscription (never forwards to _eventListeners). */
 	unsubscribe: () => void;
 	state: BackgroundSessionState;
@@ -443,7 +451,7 @@ function maskHeaders(headers: Record<string, string> | undefined): Record<string
  * is dropped under the wholesale-replacement model).
  */
 function resolveHeaders(
-	incoming: Record<string, string> | undefined,
+	incoming: Record<string, string | null> | undefined,
 	disk: Record<string, string> | undefined,
 ): Record<string, string> | undefined {
 	if (!incoming) return undefined;
@@ -465,6 +473,39 @@ function resolveHeaders(
 
 function guiDefaultAcp(gui: GuiSettings | undefined): boolean {
 	return gui?.defaultAcp === true;
+}
+
+/** Web host policy: request_user_input is the only override. Every other tool uses inspectToolExecution. */
+function webHostToolPolicy(input: HostToolPolicyInput): ToolPolicyDecision {
+	if (input.toolName === "request_user_input") return { allowed: true };
+	return inspectToolExecution(input);
+}
+
+function mergeDefinedFields<T extends object>(incoming: T, disk: T | undefined): T {
+	if (!disk) return { ...incoming };
+	const merged = { ...disk };
+	for (const key of Object.keys(incoming) as (keyof T)[]) {
+		if (incoming[key] !== undefined) merged[key] = incoming[key];
+	}
+	return merged;
+}
+
+function headerRecord(value: unknown): Record<string, string | null> | undefined {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+	const headers: Record<string, string | null> = {};
+	for (const [key, entry] of Object.entries(value)) {
+		if (typeof entry === "string" || entry === null) headers[key] = entry;
+	}
+	return headers;
+}
+
+function normalizeProbeBase(baseUrl: string): string {
+	return baseUrl.trim().replace(/\/+$/, "");
+}
+
+function webTransport(value: string): Preferences["transport"] {
+	if (value === "sse" || value === "websocket" || value === "auto") return value;
+	return "auto";
 }
 
 function initialAcp(gui: GuiSettings | undefined, parentAcp?: boolean): boolean {
@@ -528,7 +569,7 @@ export class SessionBridge {
 	/** Settings/auth reads used before a project session exists. */
 	private _offlineSettings: SettingsManager | null = null;
 	private _offlineRegistry: ModelRegistry | null = null;
-	private _mcpAdapter: McpAdapter | null = null;
+	private readonly _web: WebSessionOptions | undefined;
 	/** Physical/host cwd: bootstrap (settings/resource/session), IO, hash key. */
 	private _physicalCwd = "";
 	/** Logical/runtime cwd: model-visible, passed to createAgentSession as runtimeCwd. */
@@ -597,6 +638,7 @@ export class SessionBridge {
 		this._productEventCollector = options.productEventCollector;
 		this._mockExtensionFactory = options.mockExtensionFactory;
 		this._mockModel = options.mockModel;
+		this._web = options.web;
 	}
 
 	async start(location: ProjectLocation | string, guiSettings?: GuiSettings): Promise<void> {
@@ -622,8 +664,13 @@ export class SessionBridge {
 
 		try {
 			const settingsManager = this._createSettingsManager(this._physicalCwd);
-			const sessionDir = this._getSessionDir(this._physicalCwd, settingsManager.getSessionDir());
-			this._sessionManager = SessionManager.continueRecent(this._physicalCwd, sessionDir);
+			if (this._web) {
+				mkdirSync(this._web.sessionsDir, { recursive: true });
+				this._sessionManager = await this._openLatestWebSession(this._web.sessionsDir);
+			} else {
+				const sessionDir = this._getSessionDir(this._physicalCwd, settingsManager.getSessionDir());
+				this._sessionManager = SessionManager.continueRecent(this._physicalCwd, sessionDir);
+			}
 			if (!this._sessionManager.isFlushed()) {
 				this._sessionManager.setAcp(guiDefaultAcp(this._guiSettings));
 			}
@@ -642,7 +689,6 @@ export class SessionBridge {
 			// stopped/error. Do not fake-recover the previous runtime.
 			this._executionContext = null;
 			this._sessionManager = null;
-			this._mcpAdapter = null;
 			this._authStorage = null;
 			this._physicalCwd = "";
 			this._logicalCwd = "";
@@ -693,6 +739,14 @@ export class SessionBridge {
 		return this._generation?.todoController ?? null;
 	}
 
+	/** Active SDK session. Web callers use this borrow; it is unavailable before start and after a failed restore. */
+	currentSession(): AgentSession {
+		if (!this._session) {
+			throw new WebFault("UNAVAILABLE", "会话未激活");
+		}
+		return this._session;
+	}
+
 	/** Get the current working directory (empty if no session started). */
 	getCwd(): string {
 		return this._physicalCwd;
@@ -737,7 +791,7 @@ export class SessionBridge {
 		this._assertProjectDirectory(projectLocation);
 		const physicalPath = projectLocation.physicalPath;
 		const settingsManager = this._createSettingsManager(physicalPath);
-		const sessionDir = this._getSessionDir(physicalPath, settingsManager.getSessionDir());
+		const sessionDir = this._web?.sessionsDir ?? this._getSessionDir(physicalPath, settingsManager.getSessionDir());
 		const sessions = await SessionManager.list(physicalPath, sessionDir, undefined, {
 			includeAllMessagesText: false,
 		});
@@ -757,6 +811,46 @@ export class SessionBridge {
 
 	updateGuiSettings(settings: GuiSettings): void {
 		this._guiSettings = settings;
+	}
+
+	async promptWeb(input: PreparedInput, signal: AbortSignal, beforeRun: () => void): Promise<void> {
+		const session = this.currentSession();
+		if (this._isSessionBusy()) {
+			throw new WebFault("BUSY", "会话正在运行");
+		}
+		if (signal.aborted) {
+			throw new WebFault("INTERRUPTED", "已取消");
+		}
+		const prepared = await this._prepareWebPrompt(session, input, signal);
+		if (signal.aborted) {
+			throw new WebFault("INTERRUPTED", "已取消");
+		}
+		const onAbort = (): void => {
+			void session.abort().catch((error: unknown) => {
+				console.warn("[SessionBridge] abort from web signal failed:", error);
+			});
+		};
+		signal.addEventListener("abort", onAbort, { once: true });
+		let beforeRunCalled = false;
+		try {
+			await session.prompt(prepared.text, {
+				images: prepared.images,
+				displayText: prepared.displayText,
+				attachments: prepared.attachments,
+				expandPromptTemplates: false,
+				preflightResult: (success) => {
+					if (!success) return;
+					if (signal.aborted) {
+						throw new WebFault("INTERRUPTED", "已取消");
+					}
+					if (beforeRunCalled) return;
+					beforeRunCalled = true;
+					beforeRun();
+				},
+			});
+		} finally {
+			signal.removeEventListener("abort", onAbort);
+		}
 	}
 
 	async prompt(text: string, filePaths?: string[], clipboardImages?: ClipboardImage[]): Promise<void> {
@@ -810,6 +904,7 @@ export class SessionBridge {
 	}
 
 	async newSession(parentSession?: string): Promise<CommandResult> {
+		this._assertWebIdle();
 		const previousSessionFile = this._session?.sessionFile;
 		const sessionDir = this._sessionManager?.getSessionDir();
 		let validatedParentSession: string | undefined;
@@ -852,6 +947,7 @@ export class SessionBridge {
 	}
 
 	async switchSession(sessionPath: string): Promise<CommandResult> {
+		this._assertWebIdle();
 		const currentSessionManager = this._sessionManager;
 		if (!currentSessionManager) {
 			throw new Error("No active session.");
@@ -889,6 +985,7 @@ export class SessionBridge {
 	}
 
 	async fork(entryId: string, position: "before" | "at" = "before", label?: string): Promise<CommandResult> {
+		this._assertWebIdle();
 		const session = this._getSession();
 		const sessionManager = session.sessionManager;
 		if (!sessionManager.isPersisted()) {
@@ -1024,6 +1121,9 @@ export class SessionBridge {
 
 	async setModel(provider: string, modelId: string): Promise<void> {
 		const session = this._getSession();
+		if (this._mockModel && (provider !== this._mockModel.provider || modelId !== this._mockModel.modelId)) {
+			throw new WebFault("BAD_CONFIG", "本地演示只使用演示模型。请关闭演示模式后再切换。");
+		}
 		const model = session.modelRegistry.find(provider, modelId);
 		if (!model) {
 			throw new Error(`Model not found: ${provider}/${modelId}`);
@@ -1102,7 +1202,10 @@ export class SessionBridge {
 		if (this._readModelsProviderNames().has(provider)) {
 			throw new Error("该 provider 的凭证请在「自定义模型」分区管理");
 		}
-		this._ensureAuthStorage().set(provider, { type: "api_key", key });
+		const auth = this._ensureAuthStorage();
+		this._prepareAuthWrite(auth);
+		auth.set(provider, { type: "api_key", key });
+		this._rejectAuthErrors(auth);
 		this._refreshAuthConsumers();
 	}
 
@@ -1110,8 +1213,24 @@ export class SessionBridge {
 		if (this._readModelsProviderNames().has(provider)) {
 			throw new Error("该 provider 的凭证请在「自定义模型」分区管理");
 		}
-		this._ensureAuthStorage().remove(provider);
+		const auth = this._ensureAuthStorage();
+		this._prepareAuthWrite(auth);
+		auth.remove(provider);
+		this._rejectAuthErrors(auth);
 		this._refreshAuthConsumers();
+	}
+
+	private _prepareAuthWrite(auth: AuthStorage): void {
+		auth.drainErrors();
+		auth.reload();
+		this._rejectAuthErrors(auth);
+	}
+
+	private _rejectAuthErrors(auth: AuthStorage): void {
+		const errors = auth.drainErrors();
+		if (errors.length === 0) return;
+		auth.reload();
+		throw new WebFault("STORAGE", "凭据文件无法读写，请检查服务器上的 auth.json。");
 	}
 
 	/** Auth file used by the live session, or created on demand before one exists. */
@@ -1133,7 +1252,8 @@ export class SessionBridge {
 	private _settingsManager(): SettingsManager {
 		if (this._session) return this._session.settingsManager;
 		if (!this._offlineSettings) {
-			this._offlineSettings = SettingsManager.create(homedir(), getAgentDir());
+			const cwd = this._physicalCwd || (this._web ? getAgentDir() : homedir());
+			this._offlineSettings = SettingsManager.create(cwd, getAgentDir());
 		}
 		return this._offlineSettings;
 	}
@@ -1186,21 +1306,37 @@ export class SessionBridge {
 						headers: maskHeaders(model.headers),
 					}));
 				}
+				if (masked.modelOverrides) {
+					const overrides: Record<string, Record<string, unknown>> = {};
+					for (const [id, override] of Object.entries(masked.modelOverrides)) {
+						const copy: Record<string, unknown> = { ...override };
+						const headers = headerRecord(copy.headers);
+						if (headers) {
+							const stringHeaders: Record<string, string> = {};
+							for (const [key, value] of Object.entries(headers)) {
+								if (typeof value === "string") stringHeaders[key] = value;
+							}
+							copy.headers = maskHeaders(stringHeaders);
+						}
+						overrides[id] = copy;
+					}
+					masked.modelOverrides = overrides;
+				}
 				providers[name] = masked;
 			}
-		} catch (err) {
+		} catch {
 			providers = {};
-			schemaError = `models.json 解析失败: ${err instanceof Error ? err.message : String(err)}`;
+			// JSON.parse 的错误可能包含原文，不能把凭据片段带到浏览器。
+			schemaError = "models.json 解析失败，请检查服务器上的配置文件和读取权限。";
 		}
-		if (schemaError === undefined && this._session) {
-			schemaError = this._session.modelRegistry.getError() ?? undefined;
+		if (!schemaError && this._session?.modelRegistry.getError()) {
+			schemaError = "models.json 中有无效配置，请检查提供商和模型字段。";
 		}
 		return { providers, schemaError };
 	}
 
 	/**
 	 * Write models.json providers from the settings UI. `providers` is wholly
-	 * replaced by `incoming`; top-level non-providers fields are preserved.
 	 * replaced by `incoming`; top-level non-providers fields are preserved.
 	 * apiKey resolution: SENTINEL keeps the on-disk value, null clears the
 	 * field, any other string becomes the new key. Header VALUES follow the
@@ -1236,7 +1372,19 @@ export class SessionBridge {
 				// providers are wholly replaced by incoming; resolve apiKey/headers per protocol.
 				const merged: Record<string, CustomProviderConfig> = {};
 				for (const [name, incomingProvider] of Object.entries(incoming)) {
-					const resolved: CustomProviderConfig = { ...incomingProvider };
+					const diskProvider = diskProviders[name];
+					const resolved: CustomProviderConfig = { ...(diskProvider ?? {}) };
+					for (const [key, value] of Object.entries(incomingProvider)) {
+						if (
+							value !== undefined &&
+							key !== "apiKey" &&
+							key !== "headers" &&
+							key !== "models" &&
+							key !== "modelOverrides"
+						) {
+							(resolved as Record<string, unknown>)[key] = value;
+						}
+					}
 					// Normalize baseUrl: trim + strip trailing slashes (opencode trims only
 					// trailing slashes; we also trim whitespace). Double-safety with the UI.
 					if (typeof resolved.baseUrl === "string") {
@@ -1244,7 +1392,7 @@ export class SessionBridge {
 					}
 					const incomingApiKey = (incomingProvider as { apiKey?: string | null }).apiKey;
 					if (incomingApiKey === SENTINEL) {
-						const diskApiKey = diskProviders[name]?.apiKey;
+						const diskApiKey = diskProvider?.apiKey;
 						if (typeof diskApiKey === "string" && diskApiKey !== "") {
 							resolved.apiKey = diskApiKey;
 						} else {
@@ -1257,32 +1405,24 @@ export class SessionBridge {
 					} else {
 						delete resolved.apiKey;
 					}
-					// Resolve provider-level headers (SENTINEL keeps on-disk, null/empty drops).
-					const diskProvider = diskProviders[name];
-					const resolvedHeaders = resolveHeaders(incomingProvider.headers, diskProvider?.headers);
-					if (resolvedHeaders) {
-						resolved.headers = resolvedHeaders;
-					} else {
+					// Omitted headers stay on disk. A present map resolves SENTINEL / null / replacement.
+					if (incomingProvider.headers) {
+						const resolvedHeaders = resolveHeaders(incomingProvider.headers, diskProvider?.headers);
+						if (resolvedHeaders) resolved.headers = resolvedHeaders;
+						else delete resolved.headers;
+					} else if (!diskProvider?.headers) {
 						delete resolved.headers;
 					}
-					// Resolve each model's headers against the matching on-disk model.
-					if (resolved.models) {
-						resolved.models = resolved.models.map((model) => {
-							const diskModel = diskProvider?.models?.find((m) => m.id === model.id);
-						const resolvedModel = { ...model };
-						// The UI does not expose model-level headers; when the incoming model
-						// carries none, preserve the on-disk headers instead of dropping them
-						// (don't destroy data the UI cannot represent).
-						const resolvedModelHeaders = model.headers
-							? resolveHeaders(model.headers, diskModel?.headers)
-							: diskModel?.headers;
-							if (resolvedModelHeaders) {
-								resolvedModel.headers = resolvedModelHeaders;
-							} else {
-								delete resolvedModel.headers;
-							}
-							return resolvedModel;
-						});
+					if (incomingProvider.models) {
+						resolved.models = incomingProvider.models.map((model) =>
+							this._mergeCustomModel(model, diskProvider?.models?.find((item) => item.id === model.id)),
+						);
+					}
+					if (incomingProvider.modelOverrides) {
+						resolved.modelOverrides = this._mergeModelOverrides(
+							incomingProvider.modelOverrides,
+							diskProvider?.modelOverrides,
+						);
 					}
 					merged[name] = resolved;
 				}
@@ -1325,16 +1465,19 @@ export class SessionBridge {
 					}
 				}
 				this._applyEnabledModelScope(session);
-				schemaError = session.modelRegistry.getError() ?? undefined;
+				if (session.modelRegistry.getError()) {
+					schemaError = "models.json 中有无效配置，请检查提供商和模型字段。";
+				}
 				sessionActive = true;
 			} else {
+				this._offlineRegistry = null;
 				sessionActive = false;
 			}
 			return { success: true, schemaError, sessionActive, workersStale: false };
-		} catch (err) {
+		} catch {
 			return {
 				success: false,
-				error: err instanceof Error ? err.message : String(err),
+				error: "无法保存提供商配置，请检查服务器上 models.json 的格式和读写权限。",
 				sessionActive: this._session != null,
 				workersStale: false,
 			};
@@ -1371,7 +1514,10 @@ export class SessionBridge {
 			});
 			return { success: true, models };
 		} catch (err) {
-			return { success: false, error: err instanceof Error ? err.message : String(err) };
+			return {
+				success: false,
+				error: err instanceof ProviderModelsError ? err.message : "无法读取模型配置或凭据，请检查服务器上的配置文件。",
+			};
 		}
 	}
 
@@ -1383,6 +1529,7 @@ export class SessionBridge {
 	 * fetch module).
 	 */
 	private async _resolveProbeApiKey(params: {
+		baseUrl: string;
 		apiKey?: string;
 		providerName?: string;
 	}): Promise<string | undefined> {
@@ -1392,16 +1539,29 @@ export class SessionBridge {
 		const formKey = params.apiKey === SENTINEL ? undefined : params.apiKey?.trim();
 		if (formKey) return formKey;
 		if (!params.providerName) return undefined;
+		const savedBase = this._readModelsProviderBaseUrl(params.providerName);
+		const target = normalizeProbeBase(params.baseUrl);
+		const builtin = savedBase === undefined ? getProviders().find((name) => name === params.providerName) : undefined;
+		const matches = savedBase !== undefined
+			? normalizeProbeBase(savedBase) === target
+			: builtin && getModels(builtin).some((model) => normalizeProbeBase(model.baseUrl) === target);
+		if (!matches) {
+			throw new ProviderModelsError("接口地址已变更，请重新输入探测密钥");
+		}
 		// The bridge storage exists only after a session activated; settings
 		// can open before that, so read through a fresh AuthStorage then.
 		const authStorage = this._authStorage ?? AuthStorage.create(join(getAgentDir(), "auth.json"));
-		// A stored api_key credential must NOT go through getApiKey(): it runs
-		// the kernel resolver, which EXECUTES `!cmd` values. The settings probe
-		// never runs shell commands, so the raw stored value is routed through
-		// the probe resolver instead (same $ENV semantics, !cmd refused).
+		authStorage.drainErrors();
+		authStorage.reload();
+		const readErrors = authStorage.drainErrors();
+		if (readErrors.length > 0) {
+			throw new WebFault("STORAGE", "凭据读取失败");
+		}
+		// A stored api_key is returned raw. fetchProviderModels resolves the
+		// template once and refuses !cmd. Do not resolve it here as well.
 		const stored = authStorage.get(params.providerName);
 		if (stored?.type === "api_key") {
-			return resolveApiKeyForProbe(stored.key);
+			return stored.key;
 		}
 		// No api_key credential: getApiKey covers an OAuth credential (a token
 		// refresh may run and persist a new token, mirroring a real request)
@@ -1409,6 +1569,18 @@ export class SessionBridge {
 		const authKey = await authStorage.getApiKey(params.providerName, { includeFallback: false });
 		if (authKey !== undefined && authKey !== "") return authKey;
 		return this._readModelsProviderApiKey(params.providerName);
+	}
+
+	/** Read one provider's saved baseUrl under the models.json lock. */
+	private _readModelsProviderBaseUrl(providerName: string): string | undefined {
+		return this.withModelsLock(() => {
+			const modelsPath = join(getAgentDir(), "models.json");
+			if (!existsSync(modelsPath)) return undefined;
+			const raw = readFileSync(modelsPath, "utf-8");
+			const parsed: unknown = JSON.parse(raw);
+			const baseUrl = readModelsProviders(parsed)[providerName]?.baseUrl;
+			return typeof baseUrl === "string" && baseUrl.trim() !== "" ? baseUrl : undefined;
+		});
 	}
 
 	/** Read one provider's raw models.json apiKey under the models.json lock. */
@@ -1445,8 +1617,9 @@ export class SessionBridge {
 				const parsed: unknown = JSON.parse(raw);
 				return new Set(Object.keys(readModelsProviders(parsed)));
 			});
-		} catch {
-			return new Set();
+		} catch (error) {
+			if (error instanceof WebFault) throw error;
+			throw new WebFault("STORAGE", "models.json 无法读取，请检查文件格式和读取权限。");
 		}
 	}
 
@@ -1458,6 +1631,43 @@ export class SessionBridge {
 	 * is itself a synchronous IPC handler. lockSync on a missing file only
 	 * creates the .lock sidecar, so callers still own their existsSync branch.
 	 */
+	private _mergeCustomModel(model: CustomModelConfig, diskModel: CustomModelConfig | undefined): CustomModelConfig {
+		const resolvedModel = mergeDefinedFields(model, diskModel);
+		const resolvedModelHeaders = model.headers
+			? resolveHeaders(model.headers, diskModel?.headers)
+			: diskModel?.headers;
+		if (resolvedModelHeaders) resolvedModel.headers = resolvedModelHeaders;
+		else delete resolvedModel.headers;
+		return resolvedModel;
+	}
+
+	private _mergeModelOverrides(
+		incoming: Record<string, Record<string, unknown>>,
+		disk: Record<string, Record<string, unknown>> | undefined,
+	): Record<string, Record<string, unknown>> {
+		const mergedOverrides: Record<string, Record<string, unknown>> = {};
+		for (const [id, incomingOverride] of Object.entries(incoming)) {
+			const diskOverride = disk?.[id];
+			const mergedOverride = mergeDefinedFields(incomingOverride, diskOverride);
+			if (incomingOverride.headers === undefined) {
+				if (diskOverride?.headers !== undefined) mergedOverride.headers = diskOverride.headers;
+			} else {
+				const diskHeaders = headerRecord(diskOverride?.headers);
+				const stringDisk: Record<string, string> = {};
+				if (diskHeaders) {
+					for (const [key, value] of Object.entries(diskHeaders)) {
+						if (typeof value === "string") stringDisk[key] = value;
+					}
+				}
+				const resolvedOverrideHeaders = resolveHeaders(headerRecord(incomingOverride.headers), stringDisk);
+				if (resolvedOverrideHeaders) mergedOverride.headers = resolvedOverrideHeaders;
+				else delete mergedOverride.headers;
+			}
+			mergedOverrides[id] = mergedOverride;
+		}
+		return mergedOverrides;
+	}
+
 	private withModelsLock<T>(fn: () => T): T {
 		const modelsPath = join(getAgentDir(), "models.json");
 		let release: (() => void) | undefined;
@@ -1488,6 +1698,8 @@ export class SessionBridge {
 	}
 
 	async setPiSettings(entries: PiSettingEntry[]): Promise<void> {
+		const settingsManager = this._settingsManager();
+		await this._prepareSettingsWrite(settingsManager);
 		const session = this._session;
 		let reloadRuntime = false;
 		let refreshSystemPrompt = false;
@@ -1500,21 +1712,76 @@ export class SessionBridge {
 			reapplyModelScope ||= result.reapplyModelScope === true;
 		}
 
-		if (!session) {
-			await this._settingsManager().flush();
-			return;
+		if (session) {
+			if (reloadRuntime) {
+				await session.reload();
+				reapplyModelScope = true;
+			} else if (refreshSystemPrompt) {
+				session.refreshSystemPrompt();
+			}
+			if (reapplyModelScope) {
+				this._applyEnabledModelScope(session);
+			}
 		}
 
-		if (reloadRuntime) {
-			await session.reload();
-			reapplyModelScope = true;
-		} else if (refreshSystemPrompt) {
-			session.refreshSystemPrompt();
-		}
+		await settingsManager.flush();
+		await this._rejectSettingsErrors(settingsManager);
+	}
 
-		if (reapplyModelScope) {
-			this._applyEnabledModelScope(session);
+	readWebPreferences(): Preferences {
+		const gui = this._guiSettings;
+		const settings = this._settingsManager();
+		const enabledModels = settings.getEnabledModels();
+		const eyes = gui?.takeHerEyes;
+		return {
+			defaultProvider: gui?.defaultProvider ?? null,
+			defaultModel: gui?.defaultModel ?? null,
+			defaultThinkingLevel: gui?.defaultThinkingLevel ?? settings.getDefaultThinkingLevel() ?? "medium",
+			defaultAcp: gui?.defaultAcp === true,
+			takeHerEyes: {
+				enabled: eyes?.enabled === true,
+				...(eyes?.provider ? { provider: eyes.provider } : {}),
+				...(eyes?.modelId ? { modelId: eyes.modelId } : {}),
+			},
+			executionMode: settings.getExecutionMode(),
+			compactEnabled: settings.getCompactionEnabled(),
+			retryEnabled: settings.getRetryEnabled(),
+			autoResizeImages: settings.getImageAutoResize(),
+			blockImages: settings.getBlockImages(),
+			enabledModels: enabledModels ?? null,
+			transport: webTransport(settings.getTransport()),
+		};
+	}
+
+	async applyWebPreferences(changes: Partial<Preferences>): Promise<void> {
+		const entries: PiSettingEntry[] = [];
+		if (changes.executionMode !== undefined) entries.push({ key: "executionMode", value: changes.executionMode });
+		if (changes.compactEnabled !== undefined) entries.push({ key: "compactEnabled", value: changes.compactEnabled });
+		if (changes.retryEnabled !== undefined) entries.push({ key: "retryEnabled", value: changes.retryEnabled });
+		if (changes.autoResizeImages !== undefined) entries.push({ key: "autoResizeImages", value: changes.autoResizeImages });
+		if (changes.blockImages !== undefined) entries.push({ key: "blockImages", value: changes.blockImages });
+		if ("enabledModels" in changes) {
+			entries.push({ key: "enabledModels", value: changes.enabledModels === null ? undefined : changes.enabledModels });
 		}
+		if (changes.transport !== undefined) entries.push({ key: "transport", value: changes.transport });
+		if (entries.length === 0) return;
+		await this.setPiSettings(entries);
+	}
+
+	private async _prepareSettingsWrite(settingsManager: SettingsManager): Promise<void> {
+		const pending = settingsManager.drainErrors();
+		if (pending.length === 0) return;
+		await settingsManager.reload();
+		const errors = settingsManager.drainErrors();
+		if (errors.length === 0) return;
+		throw new WebFault("STORAGE", errors.map((entry) => entry.error.message).join("; ") || "设置读取失败");
+	}
+
+	private async _rejectSettingsErrors(settingsManager: SettingsManager): Promise<void> {
+		const errors = settingsManager.drainErrors();
+		if (errors.length === 0) return;
+		await settingsManager.reload();
+		throw new WebFault("STORAGE", errors.map((entry) => entry.error.message).join("; ") || "设置写入失败");
 	}
 
 	private _applyPiSetting(key: string, value: unknown): PiSettingApplyResult {
@@ -1678,6 +1945,10 @@ export class SessionBridge {
 
 	getAvailableModels(): ModelInfo[] {
 		if (this._session) {
+			if (this._mockModel) {
+				const mock = this._session.modelRegistry.find(this._mockModel.provider, this._mockModel.modelId);
+				return mock ? [this._toModelInfo(mock)] : [];
+			}
 			const scopedModels = this._session.scopedModels;
 			const models = scopedModels.length > 0
 				? scopedModels.map((scoped) => scoped.model)
@@ -1831,29 +2102,6 @@ export class SessionBridge {
 		}
 	}
 	// =========================================================================
-	// MCP Queries
-	// =========================================================================
-
-	mcpGetServers(): McpServerInfo[] {
-		return this._mcpAdapter?.getServers() ?? [];
-	}
-
-	mcpGetConfig(): McpConfigInfo {
-		return this._mcpAdapter?.getConfigInfo() ?? { configPaths: [], errors: [] };
-	}
-
-	async mcpListResources(serverName?: string): Promise<McpResourceInfo[]> {
-		if (!this._mcpAdapter) return [];
-		const { results, errors } = await this._mcpAdapter.listResources(serverName);
-		return results.map((r) => ({ server: r.server, resources: r.resources }));
-	}
-
-	async mcpReadResource(serverName: string | undefined, uri: string): Promise<McpResourceContent> {
-		if (!this._mcpAdapter) throw new Error("MCP adapter not available");
-		return this._mcpAdapter.readResource(serverName, uri);
-	}
-
-	// =========================================================================
 	// Event subscriptions
 	// =========================================================================
 
@@ -1901,6 +2149,7 @@ export class SessionBridge {
 		}
 		return {
 			id: active.request.id,
+			purpose: active.request.purpose,
 			questions: active.request.questions.map((question) => ({
 				id: question.id,
 				header: question.header,
@@ -1925,6 +2174,10 @@ export class SessionBridge {
 			active.generation !== this._userInputGeneration
 		) {
 			return false;
+		}
+		if (active.request.purpose === "tool_approval" && response.cancelled !== true) {
+			const approval = response.answers.approval;
+			if (approval !== "允许执行" && approval !== "拒绝") return false;
 		}
 		active.state = "terminal";
 		active.removeSignalListener?.();
@@ -2251,8 +2504,9 @@ export class SessionBridge {
 		attachments: ChatMessageAttachment[],
 		auxiliaryUsage: AuxiliaryUsageTotals,
 		eyeUsage: AuxiliaryUsageTotals,
+		signal?: AbortSignal,
 	): Promise<string | null> {
-		if (images.length === 0) return null;
+		if (this._mockModel || signal?.aborted || images.length === 0) return null;
 
 		if (session.settingsManager.getBlockImages()) return null;
 		const mainModel = session.model;
@@ -2300,12 +2554,14 @@ export class SessionBridge {
 				emittedStart = true;
 			}
 
+			if (signal?.aborted) return null;
 			const response = await completeSimple(eyeModel, this._createEyeContext(userText, images, attachments), {
 				apiKey: auth.apiKey,
 				headers: auth.headers,
 				maxTokens: TAKE_HER_EYES_MAX_TOKENS,
 				timeoutMs: TAKE_HER_EYES_TIMEOUT_MS,
 				maxRetries: 0,
+				signal,
 			});
 			const usage = response.usage;
 			for (const total of [auxiliaryUsage, eyeUsage]) {
@@ -2469,6 +2725,196 @@ export class SessionBridge {
 			value === "xhigh";
 	}
 
+	private async _openLatestWebSession(sessionDir: string): Promise<SessionManager> {
+		const listed = await SessionManager.list(this._physicalCwd, sessionDir, undefined, {
+			includeAllMessagesText: false,
+		});
+		for (const info of listed) {
+			if (this._webSessionFileProblem(info.path, info.id) === null) {
+				return SessionManager.open(info.path, sessionDir, this._physicalCwd);
+			}
+		}
+		return SessionManager.create(this._physicalCwd, sessionDir, {
+			acp: guiDefaultAcp(this._guiSettings),
+		});
+	}
+
+	async openWebSession(targetId: string | null): Promise<void> {
+		const web = this._web;
+		if (!web || !this._session || this._physicalCwd === "") {
+			throw new WebFault("UNAVAILABLE", "会话未激活");
+		}
+		this._assertWebIdle();
+		const restore = this._captureWebRestore();
+		if (targetId !== null) {
+			const listed = await SessionManager.list(this._physicalCwd, web.sessionsDir, undefined, {
+				includeAllMessagesText: false,
+			});
+			const match = listed.find((session) => session.id === targetId);
+			if (!match) throw new WebFault("NOT_FOUND", "会话不存在");
+			const problem = this._webSessionFileProblem(match.path, targetId);
+			if (problem) throw new WebFault("BAD_FILE", problem);
+			await this._closeCurrentSession("resume", match.path);
+			try {
+				const manager = SessionManager.open(match.path, web.sessionsDir, this._physicalCwd);
+				await this._activateWebManager(manager, {
+					type: "session_start",
+					reason: "resume",
+					previousSessionFile: restore.file,
+				});
+			} catch (error) {
+				await this._restoreWebSession(restore);
+				throw error;
+			}
+			return;
+		}
+		await this._closeCurrentSession("new");
+		try {
+			const manager = SessionManager.create(this._physicalCwd, web.sessionsDir, {
+				acp: guiDefaultAcp(this._guiSettings),
+			});
+			await this._activateWebManager(manager, {
+				type: "session_start",
+				reason: "new",
+				previousSessionFile: restore.file,
+			});
+		} catch (error) {
+			await this._restoreWebSession(restore);
+			throw error;
+		}
+	}
+
+	private _captureWebRestore(): { file?: string; id?: string; acp: boolean } {
+		const manager = this._sessionManager;
+		return {
+			file: this._session?.sessionFile ?? manager?.getSessionFile(),
+			id: this._session?.sessionId ?? manager?.getSessionId(),
+			acp: manager?.getAcp() === true,
+		};
+	}
+
+	private async _activateWebManager(manager: SessionManager, event: SessionStartEvent): Promise<void> {
+		this._sessionManager = manager;
+		const result = await this._createSession(this._physicalCwd, manager, event);
+		await this._activateSession(result.session);
+	}
+
+	private async _restoreWebSession(point: { file?: string; id?: string; acp: boolean }): Promise<void> {
+		const web = this._web;
+		if (!web) throw new WebFault("UNAVAILABLE", "会话恢复失败", true);
+		const file = point.file && existsSync(point.file) ? point.file : undefined;
+		try {
+			const manager = file
+				? SessionManager.open(file, web.sessionsDir, this._physicalCwd)
+				: SessionManager.create(this._physicalCwd, web.sessionsDir, {
+						...(point.id ? { id: point.id } : {}),
+						acp: point.acp,
+					});
+			await this._activateWebManager(manager, {
+				type: "session_start",
+				reason: file ? "resume" : "new",
+			});
+		} catch {
+			this._session = null;
+			this._sessionManager = null;
+			throw new WebFault("UNAVAILABLE", "会话恢复失败", true);
+		}
+	}
+
+	private _webSessionFileProblem(filePath: string, expectedId: string): string | null {
+		const sessionDir = this._web?.sessionsDir;
+		if (!sessionDir) return "会话目录不可用";
+		const candidate = resolve(filePath);
+		const root = resolve(sessionDir);
+		const relativePath = relative(root, candidate);
+		if (relativePath === "" || relativePath.startsWith("..") || isAbsolute(relativePath)) {
+			return "会话文件不在会话目录内";
+		}
+		if (!candidate.toLowerCase().endsWith(".jsonl")) return "会话文件不是 JSONL";
+		let stats;
+		try {
+			stats = lstatSync(candidate);
+		} catch {
+			return "会话文件无法读取";
+		}
+		if (stats.isSymbolicLink()) return "会话文件不能是链接";
+		if (!stats.isFile()) return "会话文件不是普通文件";
+		const header = this._readWebSessionHeader(candidate);
+		if (!header) return "会话头无效";
+		if (header.id !== expectedId) return "会话头 ID 不匹配";
+		if (!header.cwd || resolve(header.cwd) !== resolve(this._physicalCwd)) return "会话头 cwd 不匹配";
+		if (header.version !== CURRENT_SESSION_VERSION) {
+			return "会话版本不受支持";
+		}
+		// SDK open skips malformed lines and can rewrite old session formats.
+		// Reject invalid documents before allowing either open or recovery writes.
+		try {
+			branchFromEntries(loadSessionDocument(candidate).entries);
+		} catch {
+			return "会话文件不完整或过大，已保留原文件";
+		}
+		return null;
+	}
+
+	private _readWebSessionHeader(filePath: string): { id: string; cwd?: string; version?: number } | null {
+		try {
+			const fd = openSync(filePath, "r");
+			try {
+				const buffer = Buffer.alloc(65536);
+				const bytesRead = readSync(fd, buffer, 0, buffer.length, 0);
+				const firstLine = buffer.toString("utf8", 0, bytesRead).split("\n")[0]?.replace(/\r$/, "");
+				if (!firstLine) return null;
+				const header = JSON.parse(firstLine) as {
+					type?: unknown;
+					id?: unknown;
+					cwd?: unknown;
+					version?: unknown;
+				};
+				if (header.type !== "session" || typeof header.id !== "string") return null;
+				return {
+					id: header.id,
+					cwd: typeof header.cwd === "string" ? header.cwd : undefined,
+					version: typeof header.version === "number" ? header.version : undefined,
+				};
+			} finally {
+				closeSync(fd);
+			}
+		} catch {
+			return null;
+		}
+	}
+
+	private async _prepareWebPrompt(
+		session: AgentSession,
+		input: PreparedInput,
+		signal: AbortSignal,
+	): Promise<{
+		text: string;
+		images?: ImageContent[];
+		displayText: string;
+		attachments: ChatMessageAttachment[];
+	}> {
+		if (signal.aborted) throw new WebFault("INTERRUPTED", "已取消");
+		const attachments = input.attachments;
+		if (session.settingsManager.getBlockImages() || input.images.length === 0) {
+			return { text: input.text, displayText: input.displayText, attachments };
+		}
+		const visual = await this._tryTakeHerEyes(
+			session,
+			input.displayText || input.text,
+			input.images,
+			attachments,
+			this._auxiliaryUsage,
+			this._eyeUsage,
+			signal,
+		);
+		if (signal.aborted) throw new WebFault("INTERRUPTED", "已取消");
+		if (visual) {
+			return { text: input.text + visual, displayText: input.displayText, attachments };
+		}
+		return { text: input.text, images: input.images, displayText: input.displayText, attachments };
+	}
+
 	private _getSessionDir(_cwd: string, defaultSessionDir: string | undefined): string | undefined {
 		return defaultSessionDir;
 	}
@@ -2500,14 +2946,41 @@ export class SessionBridge {
 		this._userInputState = userInputState;
 		const requestUserInput = (request: RequestUserInputRequest, signal?: AbortSignal) =>
 			this._requestUserInputForGeneration(userInputState, request, signal);
-		const sessionOptions = { cwd, agentDir, sessionManager, settingsManager, sessionStartEvent, requestUserInput };
+		// ResourceLoader.reload() reloads settings. Pass explicit defaults only
+		// for a new session so restored sessions keep their recorded model.
+		const defaults = this._web && !sessionManager.isFlushed() && !this._mockModel ? this._guiSettings : undefined;
+		const sessionOptions: SoloSessionOptions["sessionOptions"] = {
+			cwd,
+			agentDir,
+			sessionManager,
+			settingsManager,
+			sessionStartEvent,
+			requestUserInput,
+			...(defaults?.defaultThinkingLevel ? { thinkingLevel: defaults.defaultThinkingLevel } : {}),
+			...(this._web
+				? {
+						tools: [...WEB_BUILTIN_TOOLS, ...ACP_TOOL_NAMES],
+						enableBuiltInEnhancementTools: true,
+						hostToolPolicyOverride: webHostToolPolicy,
+					}
+				: {}),
+		};
 		let session: AgentSession | undefined;
 		try {
 			{
 				const auxiliaryUsage = createEmptyAuxiliaryUsage();
-				const solo = await createSoloSession({
+				if (defaults?.defaultProvider && defaults.defaultModel) {
+					const authStorage = AuthStorage.create(join(agentDir, "auth.json"));
+					const modelRegistry = ModelRegistry.create(authStorage, join(agentDir, "models.json"));
+					const model = modelRegistry.find(defaults.defaultProvider, defaults.defaultModel);
+					sessionOptions.authStorage = authStorage;
+					sessionOptions.modelRegistry = modelRegistry;
+					if (model && modelRegistry.hasConfiguredAuth(model)) sessionOptions.model = model;
+				}
+				const soloOptions: SoloSessionOptions = {
 					context,
 					sessionOptions,
+					webPrompt: this._web ? writingPrompt(this._web.office) : undefined,
 					preparePlanningPrompt: async (request) => {
 						const session = this._getSession();
 						this._recordValidSoloSessionOnce();
@@ -2538,11 +3011,13 @@ export class SessionBridge {
 					recordProductEvent: (event) => this._productEventCollector?.record(event as never),
 					hostTools: () => ({
 						extensionFactories: this._mockExtensionFactory ? [this._mockExtensionFactory] : [],
+						...(this._web ? { customTools: [this._web.publishTool] } : {}),
 					}),
-				});
+				};
+				const solo = await createSoloSession(soloOptions);
 				this._generation = { ...solo, genId, agentDir, auxiliaryUsage };
 				this._authStorage = solo.authStorage;
-				this._mcpAdapter = solo.mcpAdapter;
+				if (this._web) solo.session.agent.toolExecution = "sequential";
 				this._applyEnabledModelScope(solo.session);
 				if (this._mockModel) {
 					const model = solo.session.modelRegistry.find(this._mockModel.provider, this._mockModel.modelId);
@@ -2550,7 +3025,7 @@ export class SessionBridge {
 						await solo.session.setModel(model);
 						console.log("[SessionBridge] mock model selected:", this._mockModel.provider + "/" + this._mockModel.modelId);
 					} else {
-						console.warn("[SessionBridge] mock model not found in registry:", this._mockModel);
+						throw new WebFault("BAD_CONFIG", "演示模型未注册，已停止本次启动。");
 					}
 				}
 				try {
@@ -2572,8 +3047,6 @@ export class SessionBridge {
 		const generation = this._generation;
 		this._generation = null;
 		const userInput = this._userInputState;
-		const mcpAdapter = this._mcpAdapter;
-		this._mcpAdapter = null;
 		this._authStorage = null;
 		if (generation) {
 			await generation.close({
@@ -2589,8 +3062,8 @@ export class SessionBridge {
 		this._settleClosedUserInputState(userInput);
 		try {
 			await candidateSession?.dispose();
-		} finally {
-			await mcpAdapter?.dispose();
+		} catch (error) {
+			console.error("[SessionBridge] Error disposing candidate session:", error);
 		}
 	}
 
@@ -2638,7 +3111,6 @@ export class SessionBridge {
 		targetSessionFile?: string,
 	): Promise<boolean> {
 		const session = this._session;
-		const mcpAdapter = this._mcpAdapter;
 		const generation = this._generation;
 		const userInput = this._userInputState;
 		try {
@@ -2649,7 +3121,7 @@ export class SessionBridge {
 		this._generation = null;
 		generation?.suspendDelivery();
 		return this._closeTarget(
-			{ session, mcpAdapter, generation, userInput },
+			{ session, generation, userInput },
 			reason,
 			targetSessionFile,
 			() => {
@@ -2659,7 +3131,6 @@ export class SessionBridge {
 				this._sessionManager = null;
 				this._isCompacting = false;
 				this._pendingMessageCount = 0;
-				this._mcpAdapter = null;
 				this._auxiliaryUsage = createEmptyAuxiliaryUsage();
 				this._eyeUsage = createEmptyAuxiliaryUsage();
 				this._validSoloSessionRecorded = false;
@@ -2677,7 +3148,6 @@ export class SessionBridge {
 	private async _closeTarget(
 		target: {
 			session: AgentSession | null;
-			mcpAdapter: McpAdapter | null;
 			generation: RuntimeGeneration | null;
 			userInput: UserInputSessionState;
 		},
@@ -2685,7 +3155,7 @@ export class SessionBridge {
 		targetSessionFile: string | undefined,
 		teardownActiveFields: () => void,
 	): Promise<boolean> {
-		const { session, mcpAdapter, generation, userInput } = target;
+		const { session, generation, userInput } = target;
 		if (generation) {
 			try {
 				await generation.close({
@@ -2709,11 +3179,6 @@ export class SessionBridge {
 			await session?.dispose({ reason, targetSessionFile });
 		} catch (err) {
 			console.error("[SessionBridge] Error during session dispose:", err);
-		}
-		try {
-			await mcpAdapter?.dispose();
-		} catch (err) {
-			console.error("[SessionBridge] Error during MCP adapter dispose:", err);
 		}
 		return session !== null;
 	}
@@ -2743,10 +3208,17 @@ export class SessionBridge {
 	 * has no persisted file to re-attach by.
 	 */
 	private _detachActiveSessionIfBusy(): boolean {
+		if (this._web) return false;
 		if (!this._isSessionBusy()) {
 			return false;
 		}
 		return this._detachActiveSession();
+	}
+
+	private _assertWebIdle(): void {
+		if (this._web && this._isSessionBusy()) {
+			throw new WebFault("BUSY", "会话正在运行，不能切换");
+		}
 	}
 
 	/**
@@ -2755,7 +3227,7 @@ export class SessionBridge {
 	 * (I1/I2), unsubscribe the FORWARDING subscription (background events must
 	 * never reach _eventListeners, H6), clear the renderer input card with a
 	 * "session_backgrounded" dismissal WITHOUT settling the bridge queue,
-	 * keep plan/session/MCP/foreground groups alive, attach the D5
+	 * keep plan/session/foreground groups alive, attach the D5
 	 * state-tracking subscription, broadcast, and enforce the running cap.
 	 * Synchronous end to end so no background event can slip between the
 	 * subscription swaps.
@@ -2793,7 +3265,6 @@ export class SessionBridge {
 			session,
 			sessionManager,
 			generation,
-			mcpAdapter: this._mcpAdapter,
 			unsubscribe: () => {},
 			state: suspended ? "waiting_input" : "running",
 			pendingCount: this._pendingMessageCount,
@@ -2810,7 +3281,6 @@ export class SessionBridge {
 		this._session = null;
 		this._sessionManager = null;
 		this._generation = null;
-		this._mcpAdapter = null;
 		this._auxiliaryUsage = createEmptyAuxiliaryUsage();
 		this._eyeUsage = createEmptyAuxiliaryUsage();
 		this._isCompacting = false;
@@ -2849,7 +3319,6 @@ export class SessionBridge {
 		this._session = session;
 		this._sessionManager = record.sessionManager;
 		this._generation = record.generation;
-		this._mcpAdapter = record.mcpAdapter;
 		// D3.2: re-mount the forwarding subscription. _setupEventSubscription
 		// resets the compaction/queue counters, so the record's values are
 		// restored after it (D3.1).
@@ -2999,7 +3468,6 @@ export class SessionBridge {
 		await this._closeTarget(
 			{
 				session: record.session,
-				mcpAdapter: record.mcpAdapter,
 				generation: record.generation,
 				userInput: record.userInput,
 			},

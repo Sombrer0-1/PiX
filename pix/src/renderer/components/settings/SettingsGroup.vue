@@ -11,18 +11,19 @@ defineProps<{ title: string }>();
 
 <style scoped>
 .settings-group {
-  margin-bottom: 25px;
+  margin-bottom: 30px;
 }
 h2 {
-  font-size: 14px;
+  font-size: 17px;
   font-weight: 600;
   margin-bottom: 10px;
 }
 .settings-card {
   background: white;
-  border: 1px solid #dfe3eb;
-  border-radius: 11px;
-  padding: 0 18px;
+  border: 1px solid var(--pix-border-light);
+  border-radius: 16px;
+  padding: 0 22px;
+  box-shadow: 0 3px 12px #34463504;
 }
 @media (max-width: 760px) {
   .settings-card {

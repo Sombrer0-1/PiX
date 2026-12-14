@@ -1,52 +1,51 @@
 /**
  * PiX CSS Custom Properties
  *
- * Clean, light, modern design language.
- * White theme with subtle depth and clear visual hierarchy.
+ * 网页写作区、登录和模型设置共用的排版、颜色和尺寸。
  */
 
 :root {
   /* ── Background colors ── */
-  --pix-bg-app: #ffffff;
-  --pix-bg-left: #f8f9fb;
+  --pix-bg-app: #fcfbf8;
+  --pix-bg-left: #f0f3ee;
   --pix-bg-content: #ffffff;
   --pix-bg-right: #f7f8fc;
   --pix-bg-bottom: #ffffff;
   --pix-bg-topbar: #ffffff;
-  --pix-bg-hover: #f2f3fb;
-  --pix-bg-active: #ebe9ff;
+  --pix-bg-hover: #e7ede6;
+  --pix-bg-active: #dceae0;
   --pix-bg-card: #ffffff;
-  --pix-bg-code: #f6f7fb;
+  --pix-bg-code: #f2f5ef;
   --pix-bg-input: #ffffff;
   --pix-bg-elevated: #ffffff;
 
   /* ── Border colors ── */
-  --pix-border: #dfe3eb;
-  --pix-border-card: #d5dbe7;
-  --pix-text-body: #151b2c;
-  --pix-border-light: #e8eaf0;
-  --pix-border-focus: #7567f5;
-  --pix-border-subtle: #f0f2f8;
+  --pix-border: #ccd6ce;
+  --pix-border-card: #d5e0d8;
+  --pix-text-body: #24352f;
+  --pix-border-light: #e1e6df;
+  --pix-border-focus: #488a71;
+  --pix-border-subtle: #e9eee7;
 
   /* ── Text colors ── */
-  --pix-text-primary: #202737;
-  --pix-text-secondary: #30394b;
-  --pix-text-muted: #747c8c;
+  --pix-text-primary: #203831;
+  --pix-text-secondary: #425a53;
+  --pix-text-muted: #61716a;
   --pix-text-inverse: #ffffff;
-  --pix-text-link: #6b5ce7;
+  --pix-text-link: #206252;
 
   /* ── Accent ── */
-  --pix-accent: #6b5ce7;
-  --pix-accent-hover: #584bcc;
-  --pix-accent-soft: #8b7cf6;
-  --pix-accent-light: #f0edff;
-  --pix-accent-light-hover: #e4e0ff;
+  --pix-accent: #206252;
+  --pix-accent-hover: #154c40;
+  --pix-accent-soft: #689988;
+  --pix-accent-light: #e7f1ea;
+  --pix-accent-light-hover: #dbece2;
 
   /* ── Status colors ── */
   --pix-success: #368967;
   --pix-success-bg: #ecfdf3;
   --pix-success-light: #d9fbe7;
-  --pix-error: #bf575d;
+  --pix-error: #a13e30;
   --pix-error-bg: #fff1f2;
   --pix-error-light: #ffe4e8;
   --pix-warning: #a16207;
@@ -66,7 +65,8 @@
   --pix-space-3xl: 40px;
 
   /* ── Typography ── */
-  --pix-font-ui: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei UI", sans-serif;
+  --pix-font-ui: "Segoe UI", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif;
+  --pix-font-book: "Songti SC", "STSong", "Noto Serif CJK SC", "SimSun", serif;
   --pix-font-mono: ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace;
 
   /* Font sizes */
@@ -110,10 +110,12 @@
   --pix-transition-slow: 250ms ease;
 
   /* ── Layout ── */
-  --pix-left-width: 286px;
+  --pix-left-width: 268px;
   --pix-right-width: 332px;
   --pix-topbar-height: 52px;
   --pix-window-controls-width: 138px;
   --pix-window-controls-height: 40px;
+  --pix-reading: 784px;
+  --pix-gutter: clamp(18px, 4.4vw, 66px);
   --pix-content-max-width: 920px;
 }

@@ -13,23 +13,16 @@
  */
 import { ref, computed, watch, onMounted, nextTick } from "vue";
 import SettingsRow from "./SettingsRow.vue";
-import { useWorkspaceRpc } from "../../composables/useWorkspaceRpc";
 import { useAuthStore } from "../../stores/auth-store";
+import { useSettingsStore } from "../../stores/settings-store";
 import { SENTINEL } from "../../../shared/custom-providers";
-import type { CustomProviderConfig, CustomModelConfig, CustomApi, FetchProviderModelsResult } from "../../../shared/custom-providers";
+import type { CustomProviderConfig, CustomModelConfig, CustomApi } from "../../../shared/custom-providers";
+import type { ProviderEdit } from "../../../shared/web-api";
 import { toCandidateRows, mergeFetchedModels, type ModelCandidateRow } from "../../utils/provider-models";
 
-interface GetCustomProvidersResult {
-  providers: Record<string, CustomProviderConfig>;
-  schemaError?: string;
-}
-
 interface SetCustomProvidersResult {
-  success: boolean;
   schemaError?: string;
   sessionActive: boolean;
-  workersStale?: boolean;
-  error?: string;
 }
 
 interface HeaderEntry {
@@ -65,6 +58,7 @@ interface ModelDraft {
 interface ProviderDraft {
 	/** providers map 的 key，即 provider 名 */
 	key: string;
+	originalKey: string;
 	/** 活配置（apiKey/compat 已剥离，由独立字段管理）；保留 modelOverrides/name 等未暴露字段 */
 	config: Omit<CustomProviderConfig, "models" | "compat" | "apiKey"> & { models: ModelDraft[] };
 	/** 加载时 apiKey === SENTINEL，即已配置 */
@@ -91,18 +85,9 @@ interface ProviderDraft {
 	fetchModelsError: string;
 }
 
-const rpc = useWorkspaceRpc() as ReturnType<typeof useWorkspaceRpc> & {
-	getCustomProviders(): Promise<GetCustomProvidersResult>;
-	setCustomProviders(providers: Record<string, CustomProviderConfig>): Promise<SetCustomProvidersResult>;
-	fetchProviderModels(params: {
-		baseUrl: string;
-		api: CustomApi;
-		apiKey?: string;
-		providerName?: string;
-	}): Promise<FetchProviderModelsResult | null>;
-};
+const settingsStore = useSettingsStore();
 const authStore = useAuthStore();
-const emit = defineEmits<{ "dirty-change": [dirty: boolean] }>();
+const emit = defineEmits<{ "dirty-change": [dirty: boolean]; "saving-change": [saving: boolean]; saved: [] }>();
 const providerList = ref<HTMLElement | null>(null);
 
 const loading = ref(true);
@@ -112,6 +97,8 @@ const loadError = ref("");
 const saveError = ref("");
 const savedNotice = ref("");
 const loadedDrafts = ref("");
+const locked = computed(() => loading.value || saving.value || !loadedDrafts.value);
+watch(saving, (value) => emit("saving-change", value), { flush: "sync" });
 const draftSnapshot = computed(() => JSON.stringify(drafts.value, (key: string, value: unknown) =>
   ["expanded", "showAdvanced", "showThinking", "headersOpen", "compatOpen", "fetchingModels", "fetchModelsError", "compatOverrideError", "compatOverrideWarning", "thinkingLevelMapError"].includes(key) ? undefined : value));
 const dirty = computed(() => loadedDrafts.value !== "" && draftSnapshot.value !== loadedDrafts.value);
@@ -304,6 +291,7 @@ function toDraft(key: string, cfg: CustomProviderConfig): ProviderDraft {
 	const cs = compatToDraftState(cfg);
 	const draft: ProviderDraft = {
 		key,
+		originalKey: key,
 		config: {
 			name: cfg.name,
 			baseUrl: cfg.baseUrl ?? "",
@@ -353,7 +341,7 @@ async function load(preserveDrafts = false): Promise<void> {
 	loading.value = true;
 	loadError.value = "";
 	try {
-		const result = await rpc.getCustomProviders();
+		const result = await settingsStore.getCustomProviders();
 		if (!result) throw new Error("读取提供商配置失败，请重试。");
 		if (!preserveDrafts) {
 			const previous = new Map(drafts.value.map((draft) => [draft.key.trim(), draft]));
@@ -384,9 +372,10 @@ async function load(preserveDrafts = false): Promise<void> {
 }
 
 async function addDraft(): Promise<void> {
-	if (loading.value || saving.value) return;
+	if (locked.value) return;
 	drafts.value.push({
 		key: "",
+		originalKey: "",
 		config: {
 			api: "openai-completions",
 			baseUrl: "",
@@ -520,8 +509,8 @@ function toNum(v: unknown): number | undefined {
 	return undefined;
 }
 
-function buildAndValidate(): { record: Record<string, CustomProviderConfig> } | { error: string } {
-	const record: Record<string, CustomProviderConfig> = {};
+function buildAndValidate(): { record: Record<string, ProviderEdit> } | { error: string } {
+	const record: Record<string, ProviderEdit> = {};
 	const seen = new Set<string>();
 	// #12: collect ALL validation errors across providers instead of aborting on
 	// the first, so one invalid provider does not hide the others. Save still
@@ -573,9 +562,8 @@ function buildAndValidate(): { record: Record<string, CustomProviderConfig> } | 
 		for (const m of draft.config.models) {
 			const id = (m.id ?? "").trim();
 			if (!id) continue;
-			const out: CustomModelConfig = { id };
+			const out: CustomModelConfig = { id, reasoning: m.reasoning };
 			if (m.name?.trim()) out.name = m.name.trim();
-			if (m.reasoning) out.reasoning = true;
 			if (m.input && m.input.length) out.input = m.input;
 			const cw = toNum(m.contextWindow);
 			if (cw !== undefined) out.contextWindow = cw;
@@ -614,20 +602,20 @@ function buildAndValidate(): { record: Record<string, CustomProviderConfig> } | 
 			if (hk) headers[hk] = h.value;
 		}
 
-		const cfg: CustomProviderConfig = {
+		const cfg: ProviderEdit = {
 			baseUrl,
 			api: draft.config.api,
 			authHeader: draft.config.authHeader,
+			headers,
+			models,
 		};
 		if (compat && Object.keys(compat).length) cfg.compat = compat;
 		if (draft.config.name) cfg.name = draft.config.name;
-		if (Object.keys(headers).length) cfg.headers = headers;
-		if (models.length) cfg.models = models;
 		if (draft.config.modelOverrides) cfg.modelOverrides = draft.config.modelOverrides;
 
 		// apiKey：清除发 null；输入新值发原值；已配置未改发 SENTINEL（留空保留）；否则不设字段
 		if (draft.apiKeyCleared) {
-			(cfg as { apiKey?: string | null }).apiKey = null;
+			cfg.apiKey = null;
 		} else if (draft.apiKeyInput.trim()) {
 			cfg.apiKey = draft.apiKeyInput.trim();
 		} else if (draft.keyConfigured) {
@@ -636,6 +624,12 @@ function buildAndValidate(): { record: Record<string, CustomProviderConfig> } | 
 			delete cfg.apiKey;
 		}
 
+		if (draft.originalKey && key !== draft.originalKey &&
+			(cfg.apiKey === SENTINEL || Object.values(headers).includes(SENTINEL) ||
+				Object.values(cfg.modelOverrides ?? {}).some((model) => model.headers))) {
+			errors.push(`「${key}」已改名，原凭据不会迁移。请重新输入或清除密钥和请求头，或者保留原名称。`);
+			continue;
+		}
 		record[key] = cfg;
 	}
 	if (errors.length) return { error: errors.join("\n") };
@@ -643,7 +637,7 @@ function buildAndValidate(): { record: Record<string, CustomProviderConfig> } | 
 }
 
 async function saveAll(): Promise<boolean> {
-	if (saving.value || loading.value) return false;
+	if (locked.value) return false;
 	saveError.value = "";
 	savedNotice.value = "";
 	const built = buildAndValidate();
@@ -653,29 +647,17 @@ async function saveAll(): Promise<boolean> {
 	}
 	saving.value = true;
 	try {
-		const result = await rpc.setCustomProviders(built.record);
-		if (!result?.success) {
-			saveError.value = result?.error || "保存提供商配置失败，请重试。";
-			return false;
-		}
-		try {
-			await rpc.refreshModels();
-		} catch {
-			// 无活动会话时刷新模型列表可能失败，忽略
-		}
+		const result: SetCustomProvidersResult = await settingsStore.setCustomProviders(built.record);
 		try {
 			await authStore.refreshStatus();
 		} catch {
-			// 忽略
+			saveError.value = "已写入配置，但可用模型未能刷新。请重新打开设置核对。";
 		}
 		await load();
-		// load() already surfaces schemaError via loadError; only set saveError
-		// when it differs (e.g. load() failed) to avoid a duplicate red alert.
-		if (result.schemaError && loadError.value !== result.schemaError) {
-			saveError.value = result.schemaError;
-		}
-		if (result.workersStale) {
-			savedNotice.value = "配置已保存。团队模式下 worker 会话需重启后生效，leader 已即时更新。";
+		emit("saved");
+		if (result.schemaError) {
+			savedNotice.value = "已保存，模型配置有误";
+			if (loadError.value !== result.schemaError) saveError.value = result.schemaError;
 		} else if (result.sessionActive === false) {
 			savedNotice.value = "配置已保存，将在下次启动会话时校验。";
 		} else {
@@ -759,20 +741,13 @@ async function fetchModelsFromApi(draft: ProviderDraft): Promise<void> {
 		// 表单里已输入的密钥优先（用户在测试的正是它）；已配置未改动时把 provider 名
 		// 交给主进程回读真实密钥（渲染层只见 SENTINEL 掩码，读不到明文）。
 		const apiKeyInput = draft.apiKeyInput.trim();
-		const result = await rpc.fetchProviderModels({
+		const result = await settingsStore.fetchProviderModels({
 			baseUrl,
 			api,
 			apiKey: apiKeyInput || undefined,
-			providerName: draft.keyConfigured && !draft.apiKeyCleared && !apiKeyInput ? draft.key.trim() || undefined : undefined,
+			providerName: draft.keyConfigured && draft.key.trim() === draft.originalKey && !draft.apiKeyCleared && !apiKeyInput
+				? draft.originalKey : undefined,
 		});
-		if (result === null) {
-			draft.fetchModelsError = "获取模型列表失败：RPC 通道错误";
-			return;
-		}
-		if (!result.success) {
-			draft.fetchModelsError = result.error;
-			return;
-		}
 		if (result.models.length === 0) {
 			draft.fetchModelsError = "API 未返回任何模型";
 			return;
@@ -845,10 +820,19 @@ onMounted(load);
 // Guards false->true only (a stopping session has no deferred schemaError) and
 // skips while a save/load is in flight to avoid clobbering in-progress work.
 watch(
-	() => rpc.isConnected.value,
+	() => settingsStore.connected,
 	(connected, prev) => {
 		if (connected && !prev && !saving.value && !loading.value) {
 			void load(dirty.value);
+		}
+	},
+);
+watch(
+	() => authStore.sensitiveNonce,
+	() => {
+		for (const draft of drafts.value) {
+			draft.apiKeyInput = "";
+			draft.apiKeyCleared = false;
 		}
 	},
 );
@@ -856,25 +840,21 @@ watch(
 
 <template>
   <div class="section-panel">
-    <div class="d-flex align-center justify-space-between mb-4">
+    <div class="provider-heading">
       <div>
         <h1 class="section-title">自定义提供商</h1>
-        <p class="section-desc">
-          添加第三方模型服务或中转站。配置写入
-          <code>~/.pi/agent/models.json</code>，保存后热加载。
-          若要覆盖内置 anthropic / openai，填写同名并配置接口地址即可。
-        </p>
+        <p class="section-desc">连接第三方模型服务或自建接口。配置保存在服务器上。</p>
       </div>
-      <div class="d-flex align-center" style="gap: var(--pix-space-sm);">
-        <v-btn color="primary" :loading="saving" :disabled="loading || saving" @click="saveAll">保存全部</v-btn>
-        <v-btn color="primary" variant="outlined" prepend-icon="mdi-plus" :disabled="loading || saving" @click="addDraft">
+      <div class="provider-toolbar">
+        <v-btn color="primary" :loading="saving" :disabled="locked" @click="saveAll">保存全部</v-btn>
+        <v-btn color="primary" variant="outlined" prepend-icon="mdi-plus" :disabled="locked" @click="addDraft">
           添加提供商
         </v-btn>
       </div>
     </div>
 
-    <div class="inline-hint mb-3">
-      「保存全部」与卡片保存按钮均写入全部提供商配置。
+    <div v-if="drafts.length" class="inline-hint mb-3">
+      点击保存会同时更新所有提供商。
       <span v-if="dirty">有未保存的修改。</span>
     </div>
 
@@ -894,292 +874,293 @@ watch(
     </div>
 
     <p v-else-if="drafts.length === 0 && !loadError && !saveError" class="provider-empty mb-4">
-      还没有自定义提供商。可点击右上角「添加提供商」新建。
+      还没有自定义提供商。点击「添加提供商」，填写接口地址、密钥和模型。
     </p>
 
     <v-form v-if="drafts.length > 0" :disabled="loading || saving" @submit.prevent>
-    <div ref="providerList" class="provider-list mb-4" :inert="loading || saving">
-      <v-card
-        v-for="(draft, idx) in drafts"
-        :key="idx"
-        variant="outlined"
-        :border="draft.keyConfigured ? 'success' : undefined"
-        class="provider-card mb-3"
-      >
-        <div class="provider-header" role="button" tabindex="0" :aria-expanded="draft.expanded" @keydown.enter="toggleExpand(idx)" @keydown.space.prevent="toggleExpand(idx)" @click="toggleExpand(idx)">
-          <div class="provider-info">
-            <span class="provider-name">{{ draft.key || "（未命名）" }}</span>
-            <v-chip v-if="draft.config.api" size="x-small" variant="tonal" :text="draft.config.api" label />
-            <span class="provider-baseurl text-caption text-medium-emphasis">
-              {{ draft.config.baseUrl || "未设置接口地址" }}
-            </span>
-          </div>
-          <div class="provider-meta">
-            <v-icon
-              size="small"
-              :color="draft.keyConfigured ? 'success' : undefined"
-              :icon="draft.keyConfigured ? 'mdi-check-circle' : 'mdi-circle-outline'"
-            />
-            <span class="text-caption">{{ draft.keyConfigured ? "已配置" : "未配置" }}</span>
-            <span class="text-caption text-medium-emphasis">{{ draft.config.models?.length ?? 0 }} 个模型</span>
-            <v-icon size="small" class="ml-2">{{ draft.expanded ? "mdi-chevron-up" : "mdi-chevron-down" }}</v-icon>
-          </div>
-        </div>
-
-        <div v-if="draft.expanded" class="provider-edit">
-          <SettingsRow title="提供商名称" description="填写 anthropic / openai 可覆盖内置服务并走中转；填写新名称则新增独立提供商。">
-<v-text-field
-            v-model="draft.key"
-            aria-label="提供商名称"
-            required
-            density="compact"
-          hide-details="auto" />
-</SettingsRow>
-          <SettingsRow title="接口地址" :description="baseUrlHints(draft.config.api).hint">
-<v-text-field
-            v-model="draft.config.baseUrl"
-            aria-label="接口地址"
-            required
-            :placeholder="baseUrlHints(draft.config.api).placeholder"
-            density="compact"
-          hide-details="auto" />
-</SettingsRow>
-          <SettingsRow title="API 类型" description="openai-completions 最兼容，适配大多数中转站与 OpenAI 兼容服务器。">
-<v-select
-            v-model="draft.config.api"
-            :items="apiTypeItems"
-            aria-label="API 类型"
-            density="compact"
-          hide-details="auto" />
-</SettingsRow>
-
-          <v-alert
-            v-if="authJsonOverridesKey(draft)"
-            type="warning"
-            density="compact"
-            variant="tonal"
-            class="mb-3"
-          >
-            检测到 auth.json 已为「{{ draft.key }}」保存密钥（状态来源 stored）。auth.json
-            优先级高于 models.json 的 apiKey，下方填写的密钥<strong>不会生效</strong>，实际发往中转站的是
-            auth.json 中的密钥。若要使用此处配置的中转专用密钥，需先清除 auth.json 中该 provider 的密钥：
-            由于「认证」分区在存在同名自定义 provider 时会拦截删除，请先临时改名本 provider 并保存，再到
-            「认证」分区删除密钥，最后改回名称并填写中转密钥。
-          </v-alert>
-
-          <div class="field-row mb-3">
-            <v-text-field
-              v-if="!draft.apiKeyCleared"
-              v-model="draft.apiKeyInput"
-              type="password"
-              :label="`API Key${draft.keyConfigured ? '（已配置）' : ''}`"
-              :placeholder="draft.keyConfigured ? '留空不修改；输入新值替换' : '粘贴 API 密钥或 $ENV_VAR'"
-              hint="可粘贴密钥，或填 $ENV_VAR 引用环境变量（不落盘更安全）。"
-              persistent-hint
-              density="comfortable"
-            />
-            <div v-else class="key-cleared-note">
-              <v-icon size="small" icon="mdi-alert-circle-outline" />
-              <span>密钥已标记清除，保存后生效。</span>
-              <v-btn size="x-small" variant="text" @click="draft.apiKeyCleared = false">恢复</v-btn>
+      <div ref="providerList" class="provider-list mb-4" :inert="loading || saving">
+        <v-card
+          v-for="(draft, idx) in drafts"
+          :key="idx"
+          variant="outlined"
+          :border="draft.keyConfigured ? 'success' : undefined"
+          class="provider-card mb-3"
+        >
+          <div class="provider-header" role="button" tabindex="0" :aria-expanded="draft.expanded" @keydown.enter="toggleExpand(idx)" @keydown.space.prevent="toggleExpand(idx)" @click="toggleExpand(idx)">
+            <div class="provider-info">
+              <span class="provider-name">{{ draft.key || "（未命名）" }}</span>
+              <v-chip v-if="draft.config.api" size="x-small" variant="tonal" :text="draft.config.api" label />
+              <span class="provider-baseurl">
+                {{ draft.config.baseUrl || "未设置接口地址" }}
+              </span>
             </div>
-            <v-btn
-              v-if="draft.keyConfigured && !draft.apiKeyCleared"
-              size="small"
-              variant="text"
-              color="error"
-              @click="clearKey(draft)"
-            >
-              清除密钥
-            </v-btn>
-          </div>
-          <div v-if="draft.keyConfigured && !draft.apiKeyCleared && !draft.apiKeyInput.trim()" class="key-configured-hint mb-3">
-            <v-icon size="small" color="success" icon="mdi-check-circle" />
-            <span>密钥已保存。留空保存将保留原密钥不变，<strong>无需重新输入</strong>；仅在替换时输入新值。</span>
-          </div>
-
-          <SettingsRow title="使用 Bearer 认证头 (authHeader)" description="仅 anthropic 中转站且代理期望 Authorization: Bearer 而非 x-api-key 时开启。">
-<v-switch
-            v-model="draft.config.authHeader"
-            aria-label="使用 Bearer 认证头 (authHeader)"
-            density="compact"
-          hide-details="auto" />
-</SettingsRow>
-
-          <details class="subsection mb-3" :open="draft.headersOpen" @toggle="draft.headersOpen = ($event.target as HTMLDetailsElement).open">
-            <summary class="subsection-title">Headers（可选）</summary>
-            <div class="inline-hint mb-2">
-              已配置的 Header 值经 IPC 脱敏为掩码显示，保存时自动保留原值；输入新值替换，留空则删除该 Header。
+            <div class="provider-meta">
+              <v-icon
+                size="small"
+                :color="draft.keyConfigured ? 'success' : undefined"
+                :icon="draft.keyConfigured ? 'mdi-check-circle' : 'mdi-circle-outline'"
+              />
+              <span>{{ draft.keyConfigured ? "已配置" : "未配置" }}</span>
+              <span>{{ draft.config.models?.length ?? 0 }} 个模型</span>
+              <v-icon size="small" class="ml-2">{{ draft.expanded ? "mdi-chevron-up" : "mdi-chevron-down" }}</v-icon>
             </div>
-            <div v-for="(h, hIdx) in draft.headerEntries" :key="hIdx" class="kv-row">
-              <v-text-field v-model="h.key" label="Header 名" density="comfortable" hide-details />
+          </div>
+
+          <div v-if="draft.expanded" class="provider-edit">
+            <SettingsRow title="提供商名称" description="填写 anthropic / openai 可覆盖内置服务并走中转；填写新名称则新增独立提供商。">
               <v-text-field
-                v-model="h.value"
-                label="Header 值"
-                type="password"
-                density="comfortable"
-                hide-details
+                v-model="draft.key"
+                aria-label="提供商名称"
+                required
+                density="compact"
+                hide-details="auto"
               />
-              <v-btn size="small" variant="text" color="error" aria-label="删除 Header" icon="mdi-delete" @click="removeHeader(draft, hIdx)" />
-            </div>
-            <v-btn size="small" variant="text" prepend-icon="mdi-plus" @click="addHeader(draft)">添加 Header</v-btn>
-          </details>
+            </SettingsRow>
+            <SettingsRow title="接口地址" :description="baseUrlHints(draft.config.api).hint">
+              <v-text-field
+                v-model="draft.config.baseUrl"
+                aria-label="接口地址"
+                required
+                :placeholder="baseUrlHints(draft.config.api).placeholder"
+                density="compact"
+                hide-details="auto"
+              />
+            </SettingsRow>
+            <SettingsRow title="API 类型" description="openai-completions 最兼容，适配大多数中转站与 OpenAI 兼容服务器。">
+              <v-select
+                v-model="draft.config.api"
+                :items="apiTypeItems"
+                aria-label="API 类型"
+                density="compact"
+                hide-details="auto"
+              />
+            </SettingsRow>
 
-          <details class="subsection mb-3" :open="draft.compatOpen" @toggle="draft.compatOpen = ($event.target as HTMLDetailsElement).open">
-            <summary class="subsection-title">兼容性 (compat)</summary>
-            <v-alert v-if="draft.config.api === 'openai-completions'" type="info" density="compact" variant="tonal" class="mb-3">
-              报错 503/400 或 <code>unknown variant `developer`</code>？非 OpenAI 官方的中转站通常不支持 <code>developer</code> 角色与 <code>reasoning_effort</code> 字段。切换「兼容预设」或关掉对应开关：OpenRouter 走 <code>reasoning.effort</code> 嵌套；DeepSeek/Qwen/Zai 走各自 <code>enable_thinking</code>；完全不支持 reasoning 则选「纯透传」或关掉模型「推理」。
-            </v-alert>
-            <div v-if="draft.config.api !== 'openai-completions'" class="inline-hint mb-2">
-              {{ nonOpenAiCompatNote(draft.config.api) }}
-            </div>
-            <v-select
-              :model-value="draft.compatPreset"
-              :items="presetItems"
-              label="兼容预设"
-              hint="一键设定下方 5 个关键字段；选「自定义」可手动细调。"
-              persistent-hint
-              density="comfortable"
+            <v-alert
+              v-if="authJsonOverridesKey(draft)"
+              type="warning"
+              density="compact"
+              variant="tonal"
               class="mb-3"
-              @update:model-value="applyPreset(draft, $event)"
-            />
-            <div class="compat-grid mb-2">
-              <SettingsRow title="thinkingFormat">
-<v-select
-                v-model="draft.compatThinkingFormat"
-                :items="thinkingFormatItems"
-                aria-label="thinkingFormat"
-                density="compact"
-                hide-details
-                @update:model-value="syncPreset(draft)"
+            >
+              「{{ draft.key }}」已有内置密钥。使用这个名称会将<strong>内置密钥发送到上面的接口地址</strong>。
+              如需单独使用中转密钥，请使用新的提供商名称。
+            </v-alert>
+
+            <div class="field-row mb-3">
+              <v-text-field
+                v-if="!draft.apiKeyCleared"
+                v-model="draft.apiKeyInput"
+                type="password"
+                :label="`API Key${draft.keyConfigured ? '（已配置）' : ''}`"
+                :placeholder="draft.keyConfigured ? '留空不修改；输入新值替换' : '粘贴 API 密钥或 $ENV_VAR'"
+                hint="可粘贴密钥，或填 $ENV_VAR 引用环境变量（不落盘更安全）。"
+                persistent-hint
+                density="comfortable"
               />
-</SettingsRow>
-              <SettingsRow title="maxTokensField">
-<v-select
-                v-model="draft.compatMaxTokensField"
-                :items="maxTokensFieldItems"
-                aria-label="maxTokensField"
-                density="compact"
-                hide-details
-                @update:model-value="syncPreset(draft)"
-              />
-</SettingsRow>
-            </div>
-            <div class="compat-switches mb-2">
-              <SettingsRow title="supportsReasoningEffort">
-<v-switch v-model="draft.compatSupportsReasoningEffort" aria-label="supportsReasoningEffort" density="compact" hide-details @update:model-value="syncPreset(draft)" />
-</SettingsRow>
-              <SettingsRow title="supportsStore">
-<v-switch v-model="draft.compatSupportsStore" aria-label="supportsStore" density="compact" hide-details @update:model-value="syncPreset(draft)" />
-</SettingsRow>
-              <SettingsRow title="supportsDeveloperRole">
-<v-switch v-model="draft.compatSupportsDeveloperRole" aria-label="supportsDeveloperRole" density="compact" hide-details @update:model-value="syncPreset(draft)" />
-</SettingsRow>
-            </div>
-            <div class="advanced-section">
+              <div v-else class="key-cleared-note">
+                <v-icon size="small" icon="mdi-alert-circle-outline" />
+                <span>密钥已标记清除，保存后生效。</span>
+                <v-btn size="x-small" variant="text" @click="draft.apiKeyCleared = false">恢复</v-btn>
+              </div>
               <v-btn
+                v-if="draft.keyConfigured && !draft.apiKeyCleared"
                 size="small"
                 variant="text"
-                @click="draft.showAdvanced = !draft.showAdvanced"
+                color="error"
+                @click="clearKey(draft)"
               >
-                <v-icon size="small">{{ draft.showAdvanced ? "mdi-chevron-up" : "mdi-chevron-down" }}</v-icon>
-                高级：compat 覆盖 JSON
+                清除密钥
               </v-btn>
-              <div v-if="draft.showAdvanced">
-                <v-textarea
-                  v-model="draft.compatOverrideJson"
-                  aria-label="compat 覆盖 JSON"
-                  rows="3"
-                  density="comfortable"
-                  placeholder='{ "requiresToolResultName": true }'
-                  hint="合并到上述 5 个字段之上，用于预设未覆盖的 compat 字段（如各 API 类型的专属字段）；同名结构化键会被忽略。"
-                  persistent-hint
-                  :error-messages="draft.compatOverrideError ? [draft.compatOverrideError] : []"
-                  @blur="validateOverride(draft)"
-                />
-                <div v-if="draft.compatOverrideWarning" class="compat-warn-hint">
-                  <v-icon size="small" icon="mdi-alert-outline" />
-                  <span>{{ draft.compatOverrideWarning }}</span>
-                </div>
-              </div>
             </div>
-          </details>
+            <div v-if="draft.keyConfigured && !draft.apiKeyCleared && !draft.apiKeyInput.trim()" class="key-configured-hint mb-3">
+              <v-icon size="small" color="success" icon="mdi-check-circle" />
+              <span>当前名称下已保存密钥。保留原名称并留空即可继续使用。</span>
+            </div>
 
-          <div class="subsection mb-3">
-            <div class="subsection-title">模型列表</div>
-            <div class="inline-hint mb-2">覆盖内置服务时留空模型列表即保留全部内置模型。每个模型可单独配置思考档位映射。</div>
-            <details v-for="(model, mIdx) in draft.config.models" :key="mIdx" class="model-block" :open="model.expanded" @toggle="model.expanded = ($event.target as HTMLDetailsElement).open">
-              <summary>{{ model.name || model.id || "新模型" }}<span>{{ model.id }}</span></summary>
-              <div class="model-row">
-                <v-text-field v-model="model.id" label="模型 ID" placeholder="如 gpt-5.6-luna" density="comfortable" hide-details class="model-id-field" />
-                <v-text-field v-model="model.name" label="显示名" density="comfortable" hide-details />
-                <v-switch v-model="model.reasoning" label="推理" density="compact" hide-details />
-                <v-select v-model="model.input" :items="inputItems" label="输入" multiple chips density="comfortable" hide-details />
-                <v-text-field v-model.number="model.contextWindow" label="上下文窗口" type="number" density="comfortable" hide-details />
-                <v-text-field v-model.number="model.maxTokens" label="最大输出" type="number" density="comfortable" hide-details />
-                <v-btn size="small" variant="text" color="error" aria-label="删除模型" icon="mdi-delete" @click="removeModel(draft, mIdx)" />
+            <SettingsRow title="使用 Bearer 认证头 (authHeader)" description="仅 anthropic 中转站且代理期望 Authorization: Bearer 而非 x-api-key 时开启。">
+              <v-switch
+                v-model="draft.config.authHeader"
+                aria-label="使用 Bearer 认证头 (authHeader)"
+                density="compact"
+                hide-details="auto"
+              />
+            </SettingsRow>
+
+            <details class="subsection mb-3" :open="draft.headersOpen" @toggle="draft.headersOpen = ($event.target as HTMLDetailsElement).open">
+              <summary class="subsection-title">Headers（可选）</summary>
+              <div class="inline-hint mb-2">
+                已保存的请求头以掩码显示。输入新值可替换，清空可删除。
               </div>
-              <div class="model-thinking">
-                <v-btn size="x-small" variant="text" @click="model.showThinking = !model.showThinking">
-                  <v-icon size="small">{{ model.showThinking ? "mdi-chevron-up" : "mdi-chevron-down" }}</v-icon>
-                  思考档位映射 thinkingLevelMap
+              <div v-for="(h, hIdx) in draft.headerEntries" :key="hIdx" class="kv-row">
+                <v-text-field v-model="h.key" label="Header 名" density="comfortable" hide-details />
+                <v-text-field
+                  v-model="h.value"
+                  label="Header 值"
+                  type="password"
+                  density="comfortable"
+                  hide-details
+                />
+                <v-btn size="small" variant="text" color="error" aria-label="删除 Header" icon="mdi-delete" @click="removeHeader(draft, hIdx)" />
+              </div>
+              <v-btn size="small" variant="text" prepend-icon="mdi-plus" @click="addHeader(draft)">添加 Header</v-btn>
+            </details>
+
+            <details class="subsection mb-3" :open="draft.compatOpen" @toggle="draft.compatOpen = ($event.target as HTMLDetailsElement).open">
+              <summary class="subsection-title">兼容性 (compat)</summary>
+              <v-alert v-if="draft.config.api === 'openai-completions'" type="info" density="compact" variant="tonal" class="mb-3">
+                报错 503/400 或 <code>unknown variant `developer`</code>？非 OpenAI 官方的中转站通常不支持 <code>developer</code> 角色与 <code>reasoning_effort</code> 字段。切换「兼容预设」或关掉对应开关：OpenRouter 走 <code>reasoning.effort</code> 嵌套；DeepSeek/Qwen/Zai 走各自 <code>enable_thinking</code>；完全不支持 reasoning 则选「纯透传」或关掉模型「推理」。
+              </v-alert>
+              <div v-if="draft.config.api !== 'openai-completions'" class="inline-hint mb-2">
+                {{ nonOpenAiCompatNote(draft.config.api) }}
+              </div>
+              <v-select
+                :model-value="draft.compatPreset"
+                :items="presetItems"
+                label="兼容预设"
+                hint="一键设定下方 5 个关键字段；选「自定义」可手动细调。"
+                persistent-hint
+                density="comfortable"
+                class="mb-3"
+                @update:model-value="applyPreset(draft, $event)"
+              />
+              <div class="compat-grid mb-2">
+                <SettingsRow title="thinkingFormat">
+                  <v-select
+                    v-model="draft.compatThinkingFormat"
+                    :items="thinkingFormatItems"
+                    aria-label="thinkingFormat"
+                    density="compact"
+                    hide-details
+                    @update:model-value="syncPreset(draft)"
+                  />
+                </SettingsRow>
+                <SettingsRow title="maxTokensField">
+                  <v-select
+                    v-model="draft.compatMaxTokensField"
+                    :items="maxTokensFieldItems"
+                    aria-label="maxTokensField"
+                    density="compact"
+                    hide-details
+                    @update:model-value="syncPreset(draft)"
+                  />
+                </SettingsRow>
+              </div>
+              <div class="compat-switches mb-2">
+                <SettingsRow title="supportsReasoningEffort">
+                  <v-switch v-model="draft.compatSupportsReasoningEffort" aria-label="supportsReasoningEffort" density="compact" hide-details @update:model-value="syncPreset(draft)" />
+                </SettingsRow>
+                <SettingsRow title="supportsStore">
+                  <v-switch v-model="draft.compatSupportsStore" aria-label="supportsStore" density="compact" hide-details @update:model-value="syncPreset(draft)" />
+                </SettingsRow>
+                <SettingsRow title="supportsDeveloperRole">
+                  <v-switch v-model="draft.compatSupportsDeveloperRole" aria-label="supportsDeveloperRole" density="compact" hide-details @update:model-value="syncPreset(draft)" />
+                </SettingsRow>
+              </div>
+              <div class="advanced-section">
+                <v-btn
+                  size="small"
+                  variant="text"
+                  @click="draft.showAdvanced = !draft.showAdvanced"
+                >
+                  <v-icon size="small">{{ draft.showAdvanced ? "mdi-chevron-up" : "mdi-chevron-down" }}</v-icon>
+                  高级：compat 覆盖 JSON
                 </v-btn>
-                <div v-if="model.showThinking" class="thinking-section">
+                <div v-if="draft.showAdvanced">
                   <v-textarea
-                    v-model="model.thinkingLevelMapJson"
-                    aria-label="思考档位映射 JSON"
+                    v-model="draft.compatOverrideJson"
+                    aria-label="compat 覆盖 JSON"
                     rows="3"
                     density="comfortable"
-                    placeholder='{ "low": null, "medium": null, "high": "high", "xhigh": "max" }'
-                    hint="把 pi 档位映射到该模型接受的 reasoning 值。未列出的档位默认显示并按原值发送；要隐藏某档位必须显式写 null（如 &quot;low&quot;: null）。xhigh 需在此声明才出现最高档。仅对该模型生效。"
+                    placeholder='{ "requiresToolResultName": true }'
+                    hint="合并到上述 5 个字段之上，用于预设未覆盖的 compat 字段（如各 API 类型的专属字段）；同名结构化键会被忽略。"
                     persistent-hint
-                    :error-messages="model.thinkingLevelMapError ? [model.thinkingLevelMapError] : []"
-                    @blur="validateThinkingLevelMap(model)"
+                    :error-messages="draft.compatOverrideError ? [draft.compatOverrideError] : []"
+                    @blur="validateOverride(draft)"
                   />
+                  <div v-if="draft.compatOverrideWarning" class="compat-warn-hint">
+                    <v-icon size="small" icon="mdi-alert-outline" />
+                    <span>{{ draft.compatOverrideWarning }}</span>
+                  </div>
                 </div>
               </div>
             </details>
-            <div class="model-list-actions">
-              <v-btn size="small" variant="text" prepend-icon="mdi-plus" @click="addModel(draft)">添加模型</v-btn>
-              <!-- disabled 的 v-btn 不参与命中测试（.v-btn--disabled{pointer-events:none}），tooltip 必须挂在包裹元素上才能在禁用态显示原因 -->
-              <v-tooltip location="top" :disabled="!fetchModelsBlockedReason(draft)">
-                <template #activator="{ props: tooltipProps }">
-                  <span v-bind="tooltipProps">
-                    <v-btn
-                      size="small"
-                      variant="text"
-                      prepend-icon="mdi-cloud-download-outline"
-                      :loading="draft.fetchingModels"
-                      :disabled="!!fetchModelsBlockedReason(draft) || saving"
-                      @click="fetchModelsFromApi(draft)"
-                    >
-                      从 API 获取模型
-                    </v-btn>
-                  </span>
-                </template>
-                {{ fetchModelsBlockedReason(draft) }}
-              </v-tooltip>
-            </div>
-            <div v-if="draft.fetchModelsError" class="fetch-error-hint">
-              <v-icon size="small" icon="mdi-alert-circle-outline" />
-              <span>{{ draft.fetchModelsError }}</span>
-            </div>
-          </div>
 
-          <div class="provider-actions">
-            <v-btn color="primary" variant="tonal" :loading="saving" :disabled="loading || saving" @click="saveAll">保存</v-btn>
-            <v-btn color="error" variant="text" :disabled="loading || saving" @click="requestDelete(idx)">删除</v-btn>
+            <div class="subsection mb-3">
+              <div class="subsection-title">模型列表</div>
+              <div class="inline-hint mb-2">覆盖内置服务时留空模型列表即保留全部内置模型。每个模型可单独配置思考档位映射。</div>
+              <details v-for="(model, mIdx) in draft.config.models" :key="mIdx" class="model-block" :open="model.expanded" @toggle="model.expanded = ($event.target as HTMLDetailsElement).open">
+                <summary>{{ model.name || model.id || "新模型" }}<span v-if="model.name && model.name !== model.id">{{ model.id }}</span></summary>
+                <div class="model-row">
+                  <v-text-field v-model="model.id" label="模型 ID" placeholder="填写服务商提供的模型 ID" density="comfortable" hide-details class="model-id-field" />
+                  <v-text-field v-model="model.name" label="显示名" density="comfortable" hide-details />
+                  <v-switch v-model="model.reasoning" label="推理" density="compact" hide-details />
+                  <v-select v-model="model.input" :items="inputItems" label="输入" multiple chips density="comfortable" hide-details />
+                  <v-text-field v-model.number="model.contextWindow" label="上下文窗口" type="number" density="comfortable" hide-details />
+                  <v-text-field v-model.number="model.maxTokens" label="最大输出" type="number" density="comfortable" hide-details />
+                  <v-btn size="small" variant="text" color="error" aria-label="删除模型" icon="mdi-delete" @click="removeModel(draft, mIdx)" />
+                </div>
+                <div class="model-thinking">
+                  <v-btn size="x-small" variant="text" @click="model.showThinking = !model.showThinking">
+                    <v-icon size="small">{{ model.showThinking ? "mdi-chevron-up" : "mdi-chevron-down" }}</v-icon>
+                    思考档位映射 thinkingLevelMap
+                  </v-btn>
+                  <div v-if="model.showThinking" class="thinking-section">
+                    <v-textarea
+                      v-model="model.thinkingLevelMapJson"
+                      aria-label="思考档位映射 JSON"
+                      rows="3"
+                      density="comfortable"
+                      placeholder='{ "low": null, "medium": null, "high": "high", "xhigh": "max" }'
+                      hint="把 pi 档位映射到该模型接受的 reasoning 值。未列出的档位默认显示并按原值发送；要隐藏某档位必须显式写 null（如 &quot;low&quot;: null）。xhigh 需在此声明才出现最高档。仅对该模型生效。"
+                      persistent-hint
+                      :error-messages="model.thinkingLevelMapError ? [model.thinkingLevelMapError] : []"
+                      @blur="validateThinkingLevelMap(model)"
+                    />
+                  </div>
+                </div>
+              </details>
+              <div class="model-list-actions">
+                <v-btn size="small" variant="text" prepend-icon="mdi-plus" @click="addModel(draft)">添加模型</v-btn>
+                <!-- disabled 的 v-btn 不参与命中测试（.v-btn--disabled{pointer-events:none}），tooltip 必须挂在包裹元素上才能在禁用态显示原因 -->
+                <v-tooltip location="top" :disabled="!fetchModelsBlockedReason(draft)">
+                  <template #activator="{ props: tooltipProps }">
+                    <span v-bind="tooltipProps">
+                      <v-btn
+                        size="small"
+                        variant="text"
+                        prepend-icon="mdi-cloud-download-outline"
+                        :loading="draft.fetchingModels"
+                        :disabled="!!fetchModelsBlockedReason(draft) || saving"
+                        @click="fetchModelsFromApi(draft)"
+                      >
+                        从 API 获取模型
+                      </v-btn>
+                    </span>
+                  </template>
+                  {{ fetchModelsBlockedReason(draft) }}
+                </v-tooltip>
+              </div>
+              <div v-if="draft.fetchModelsError" class="fetch-error-hint">
+                <v-icon size="small" icon="mdi-alert-circle-outline" />
+                <span>{{ draft.fetchModelsError }}</span>
+              </div>
+            </div>
+
+            <div class="provider-actions">
+              <v-btn color="primary" variant="tonal" :loading="saving" :disabled="loading || saving" @click="saveAll">保存</v-btn>
+              <v-btn color="error" variant="text" :disabled="loading || saving" @click="requestDelete(idx)">删除</v-btn>
+            </div>
           </div>
-        </div>
-      </v-card>
-    </div>
+        </v-card>
+      </div>
     </v-form>
 
     <v-dialog v-model="deleteDialogOpen" max-width="420" persistent>
       <v-card>
-        <v-card-title class="text-h6">删除 Provider</v-card-title>
+        <v-card-title class="text-h6">删除提供商</v-card-title>
         <v-card-text>
-          确定删除「{{ deleteTargetName }}」？该操作不可撤销，确认后立即保存并写入磁盘。
+          确定删除「{{ deleteTargetName }}」？确认后无法撤销，其他提供商的修改也会一起保存。
         </v-card-text>
         <v-card-actions>
           <v-spacer />
@@ -1222,222 +1203,105 @@ watch(
 </template>
 
 <style scoped>
-.provider-list {
+.provider-heading, .provider-toolbar, .provider-header, .provider-info, .provider-meta,
+.key-cleared-note, .key-configured-hint, .model-list-actions, .provider-actions {
   display: flex;
-  flex-direction: column;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
 }
-
+.provider-heading, .provider-header { justify-content: space-between; }
+.provider-heading { margin-bottom: 22px; }
+.provider-heading .section-desc { margin-bottom: 0; }
 .provider-card {
-  padding: 0 18px;
-  border: 1px solid var(--pix-border);
-  border-radius: 11px !important;
+  padding: 0 22px;
+  border: 1px solid var(--pix-border-light);
+  border-radius: 16px !important;
   background: var(--pix-bg-card);
 }
-
+.provider-card:hover { border-color: #afc8b9; }
 .provider-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
   cursor: pointer;
   user-select: none;
   padding: 16px 0;
   min-height: 70px;
-  flex-wrap: wrap;
+}
+.provider-header:focus-visible { outline-offset: -2px; }
+.provider-info { min-width: 0; overflow-wrap: anywhere; }
+.provider-name { font-weight: 600; font-size: 17px; }
+.provider-baseurl, .provider-meta {
+  color: var(--pix-text-muted);
+  font-size: 14px;
+}
+.provider-baseurl { max-width: 32ch; }
+.provider-meta { gap: 7px; }
+.provider-edit { padding-bottom: 16px; border-top: 1px solid var(--pix-border-light); }
+.field-row, .kv-row, .fetch-error-hint, .compat-warn-hint {
+  display: flex;
+  align-items: flex-start;
   gap: 10px;
 }
-
-.provider-info {
-  display: flex;
-  align-items: center;
-  gap: var(--pix-space-sm);
-  flex-wrap: wrap;
-  min-width: 0;
-}
-
-.provider-name {
-  font-weight: 600;
-  font-size: var(--pix-text-md);
-  font-family: var(--pix-font-ui);
-}
-
-.provider-baseurl {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  max-width: 280px;
-}
-
-.provider-meta {
-  display: flex;
-  align-items: center;
-  gap: var(--pix-space-xs);
-  flex-shrink: 0;
-}
-
-.provider-edit {
-  padding: 0 0 16px;
-  border-top: 1px solid var(--pix-border-light);
-  display: flex;
-  flex-direction: column;
-}
-
-.field-row {
-  display: flex;
-  align-items: flex-start;
-  gap: var(--pix-space-sm);
-}
-
-.key-cleared-note {
-  display: flex;
-  align-items: center;
-  gap: var(--pix-space-xs);
-  font-size: var(--pix-text-sm);
+.field-row { margin-top: 12px; }
+.kv-row { margin-bottom: 12px; }
+.key-cleared-note, .key-configured-hint, .inline-hint, .compat-warn-hint, .fetch-error-hint {
+  overflow-wrap: anywhere;
+  font-size: 15px;
+  line-height: 1.65;
   color: var(--pix-text-secondary);
-  padding: 6px 0;
 }
-
-.key-configured-hint {
-  display: flex;
-  align-items: center;
-  gap: var(--pix-space-xs);
-  font-size: var(--pix-text-sm);
-  color: rgb(var(--v-theme-success));
+.key-configured-hint { color: var(--pix-accent); }
+.subsection { padding: 10px 0; border-top: 1px solid var(--pix-border-light); }
+.subsection-title { font-size: 16px; font-weight: 600; }
+.subsection summary {
+  cursor: pointer;
+  min-height: 44px;
+  padding: 9px 0;
+  font-size: 16px;
+  overflow-wrap: anywhere;
 }
-
-.subsection {
-  padding: 14px 0;
-  border-top: 1px solid var(--pix-border-light);
-}
-
-.subsection-title {
-  font-size: var(--pix-text-sm);
-  font-weight: 600;
-  color: var(--pix-text-primary);
-}
-
-.kv-row,
-.model-row {
-  display: flex;
-  align-items: center;
-  gap: var(--pix-space-sm);
-  flex-wrap: wrap;
-}
-
-.model-id-field {
-  min-width: 0;
-}
-
-.compat-grid {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: var(--pix-space-sm);
-}
-
-.compat-switches {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--pix-space-md);
-}
-
+.subsection[open] > summary { margin-bottom: 12px; }
 .model-block {
   border: 1px solid var(--pix-border-light);
-  border-radius: 8px;
-  padding: var(--pix-space-sm);
-  margin-bottom: var(--pix-space-sm);
+  border-radius: 10px;
+  padding: 5px 14px;
+  margin-bottom: 10px;
 }
-
-.model-thinking {
-  margin-top: var(--pix-space-xs);
-}
-
-.thinking-section {
-  margin-top: var(--pix-space-xs);
-}
-
-.advanced-section {
-  margin-top: var(--pix-space-xs);
-  display: flex;
-  flex-direction: column;
-  gap: var(--pix-space-xs);
-}
-
-.compat-warn-hint {
-  display: flex;
-  align-items: flex-start;
-  gap: var(--pix-space-xs);
-  margin-top: var(--pix-space-xs);
-  font-size: var(--pix-text-xs);
-  color: rgb(var(--v-theme-warning));
-}
-
+.model-block summary { font-weight: 600; }
+.model-block summary span { font-size: 14px; font-weight: 400; color: var(--pix-text-muted); margin-left: 12px; }
+.model-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; padding-top: 14px; }
+.model-row > *, .provider-edit :deep(.v-input) { min-width: 0; }
+.model-thinking, .thinking-section, .advanced-section, .fetch-error-hint, .compat-warn-hint { margin-top: 8px; }
+.advanced-section, .model-thinking { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
+.advanced-section > div, .thinking-section { width: 100%; }
+.compat-warn-hint { color: var(--pix-warning); }
+.fetch-error-hint { color: var(--pix-error); }
 .provider-empty {
-	margin: 0;
-	padding: 14px 16px;
-	border: 1px dashed var(--pix-border);
-	border-radius: 8px;
-	background: var(--pix-bg-code);
-	color: var(--pix-text-muted);
-	font-size: 13px;
-	line-height: 1.6;
+  padding: 26px 20px;
+  border: 1px dashed var(--pix-border);
+  border-radius: 14px;
+  background: white;
+  color: var(--pix-text-muted);
+  font-size: 16px;
+  line-height: 1.7;
 }
-.inline-hint {
-  font-size: var(--pix-text-xs);
-  color: var(--pix-text-secondary);
-}
-
-.provider-actions {
-  display: flex;
-  gap: var(--pix-space-sm);
-  justify-content: flex-end;
-  margin-top: var(--pix-space-sm);
-}
-
-.model-list-actions {
-  display: flex;
-  align-items: center;
-  gap: var(--pix-space-xs);
-  flex-wrap: wrap;
-}
-
-.fetch-error-hint {
-  display: flex;
-  align-items: flex-start;
-  gap: var(--pix-space-xs);
-  margin-top: var(--pix-space-xs);
-  font-size: var(--pix-text-xs);
-  color: rgb(var(--v-theme-error));
-}
-
-/* 错误文案内嵌完整 URL（长不可断 token），防止撑破卡片 */
-.fetch-error-hint span {
-  overflow-wrap: anywhere;
-  min-width: 0;
-}
-
+.provider-actions { padding-top: 16px; justify-content: flex-end; border-top: 1px solid var(--pix-border-light); }
+.provider-retry { color: var(--pix-accent); margin-left: 12px; min-height: 44px; }
 .candidate-list {
   border: 1px solid var(--pix-border-light);
-  border-radius: 8px;
-  max-height: 420px;
+  border-radius: 10px;
+  max-height: min(420px, 52vh);
   overflow-y: auto;
 }
-
-.candidate-id {
-  font-weight: 500;
-  font-size: var(--pix-text-sm);
-  word-break: break-all;
+.candidate-id { font-weight: 500; font-size: 15px; overflow-wrap: anywhere; }
+.provider-list :deep(.v-btn) { max-width: 100%; min-height: 44px; font-size: 15px; }
+.provider-list :deep(.v-btn__content) { white-space: normal; overflow-wrap: anywhere; }
+.provider-list :deep(.setting-copy) { overflow-wrap: anywhere; }
+@media (max-width: 980px) {
+  .provider-card { padding-inline: 14px; }
+  .model-row { grid-template-columns: minmax(0, 1fr); }
+  .kv-row, .field-row { flex-wrap: wrap; }
+  .kv-row > .v-input, .field-row > .v-input { flex: 1 1 100%; }
+  .provider-toolbar { gap: 6px; }
+  .provider-list :deep(.v-btn) { padding-inline: 8px; }
 }
-.provider-retry { color: var(--pix-accent); margin-left: 12px; }
-
-.subsection summary { cursor: pointer; padding: 6px 0; font-size: 14px; }
-.subsection[open] > summary { margin-bottom: 14px; }
-.model-block summary { cursor: pointer; font-size: 14px; font-weight: 600; padding: 8px 0; overflow-wrap: anywhere; }
-.model-block summary span { font-size: 12px; font-weight: 400; color: var(--pix-text-muted); margin-left: 12px; }
-.model-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; padding-top: 14px; }
-.model-row > * { min-width: 0; }
-.provider-edit :deep(.v-input) { min-width: 0; }
-.provider-baseurl, .inline-hint, .key-cleared-note, .key-configured-hint { overflow-wrap: anywhere; white-space: normal; }
-.provider-meta { flex-wrap: wrap; }
-.provider-actions { padding-top: 14px; border-top: 1px solid var(--pix-border-light); }
-.provider-list :deep(.v-btn) { font-size: 13px; height: 34px; }
-@media (max-width: 980px) { .compat-grid, .model-row { grid-template-columns: minmax(0, 1fr); } .kv-row, .field-row { flex-wrap: wrap; } .kv-row > .v-input { flex: 1 1 100%; } .provider-actions { flex-wrap: wrap; } }
 </style>

@@ -3,13 +3,11 @@
  * RightPanel - Session inspector
  */
 import { computed, ref, onMounted, onUnmounted, watch } from "vue";
-import { useRouter } from "vue-router";
 import { useWorkspaceRpc } from "../../composables/useWorkspaceRpc";
 import { useProjectStore } from "../../stores/project-store";
 import { useTodoStore } from "../../stores/todo-store";
 import TokenStats from "../status/TokenStats.vue";
 import TodoCard from "../todo/TodoCard.vue";
-import type { McpServerInfo } from "../../../shared/types";
 
 const rpc = useWorkspaceRpc();
 const projectStore = useProjectStore();
@@ -67,12 +65,6 @@ const goalTimeText = computed(() => {
   return rest > 0 ? `${hours} 小时 ${rest} 分钟` : `${hours} 小时`;
 });
 
-// ---- MCP status ----
-const router = useRouter();
-const mcpServers = ref<McpServerInfo[]>([]);
-const mcpError = ref("");
-const mcpConnected = computed(() => mcpServers.value.filter((s) => s.status === "connected").length);
-
 // ---- Background tasks ----
 interface BackgroundTask {
   taskId: string;
@@ -125,36 +117,7 @@ async function stopBackgroundTask(taskId: string): Promise<void> {
     console.error("[RightPanel] Stop background task failed:", err);
   }
 }
-const mcpFailed = computed(() => mcpServers.value.filter((s) => s.status === "failed").length);
-const mcpTotal = computed(() => mcpServers.value.length);
-const connectedMcpServers = computed(() => mcpServers.value.filter((s) => s.status === "connected"));
-const failedMcpServers = computed(() => mcpServers.value.filter((s) => s.status === "failed"));
-const pendingMcpServers = computed(() =>
-  mcpServers.value.filter((s) => s.status !== "connected" && s.status !== "failed")
-);
-
-async function refreshMcp(): Promise<void> {
-  const mode = false;
-  try {
-    const servers = await rpc.mcpGetServers();
-    if (false === mode) { mcpServers.value = servers; mcpError.value = ""; }
-  } catch {
-    if (false === mode) mcpError.value = "MCP 状态读取失败";
-  }
-}
-
-function goToMcpSettings(): void {
-  router.push({ path: "/settings", query: { section: "mcp" } });
-}
-
-function mcpStatusText(status: McpServerInfo["status"]): string {
-  if (status === "connecting") return "连接中";
-  if (status === "disconnected") return "未连接";
-  return status;
-}
-
 onMounted(() => {
-  refreshMcp();
   refreshBackgroundTasks();
   startBgPoll();
 });
@@ -163,7 +126,6 @@ onUnmounted(() => {
 });
 watch(() => rpc.isConnected.value, (connected) => {
   if (connected) {
-    refreshMcp();
     refreshBackgroundTasks();
     startBgPoll();
   } else {
@@ -172,7 +134,6 @@ watch(() => rpc.isConnected.value, (connected) => {
   }
 });
 watch(() => false, () => {
-  mcpServers.value = [];
   backgroundTasks.value = [];
 });
 </script>
@@ -223,61 +184,6 @@ watch(() => false, () => {
         </button>
       </div>
       <TokenStats />
-    </div>
-
-    <!-- MCP card -->
-    <div class="info-card">
-      <div class="card-title-row">
-        <span class="card-title">MCP 服务器</span>
-        <button
-          class="card-action-btn"
-          @click="goToMcpSettings"
-          title="MCP 设置"
-        >
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
-        </button>
-      </div>
-      <div v-if="mcpError" class="mcp-read-error" role="alert">{{ mcpError }}<button @click="refreshMcp">重试</button></div>
-      <div v-else class="mcp-overview" :class="mcpFailed > 0 ? 'warning' : 'ok'">
-        <span class="mcp-count">{{ mcpConnected }}/{{ mcpTotal }}</span>
-        <span class="mcp-count-label">已连接</span>
-        <span v-if="mcpFailed > 0" class="mcp-failed-count">{{ mcpFailed }} 失败</span>
-      </div>
-      <div class="mcp-server-list">
-        <div
-          v-for="server in connectedMcpServers"
-          :key="server.name"
-          class="mcp-server-row connected"
-          :title="`${server.name} · ${server.transport} · ${server.toolCount} 个工具`"
-        >
-          <span class="mcp-server-dot"></span>
-          <span class="mcp-server-name">{{ server.name }}</span>
-          <span class="mcp-server-meta">{{ server.toolCount }} 工具</span>
-        </div>
-        <div
-          v-for="server in failedMcpServers"
-          :key="server.name"
-          class="mcp-server-block failed"
-        >
-          <div class="mcp-server-row failed" :title="server.error || server.name">
-            <span class="mcp-server-dot"></span>
-            <span class="mcp-server-name">{{ server.name }}</span>
-            <span class="mcp-server-meta">失败</span>
-          </div>
-          <!-- The concrete error is shown inline, not folded into a generic startup failure. -->
-          <div v-if="server.error" class="mcp-server-error">{{ server.error }}</div>
-        </div>
-        <div
-          v-for="server in pendingMcpServers"
-          :key="server.name"
-          class="mcp-server-row pending"
-          :title="server.name"
-        >
-          <span class="mcp-server-dot"></span>
-          <span class="mcp-server-name">{{ server.name }}</span>
-          <span class="mcp-server-meta">{{ mcpStatusText(server.status) }}</span>
-        </div>
-      </div>
     </div>
 
     <!-- Background shell tasks -->
@@ -542,106 +448,6 @@ watch(() => false, () => {
   color: var(--pix-warning);
 }
 
-/* ── MCP status ── */
-.mcp-overview {
-  display: flex;
-  align-items: baseline;
-  gap: 6px;
-  margin-bottom: var(--pix-space-sm);
-}
-
-.mcp-count {
-  font-family: var(--pix-font-mono);
-  font-size: var(--pix-text-xl);
-  font-weight: var(--pix-weight-semibold);
-  color: var(--pix-success);
-}
-
-.mcp-overview.warning .mcp-count {
-  color: var(--pix-warning);
-}
-
-.mcp-count-label,
-.mcp-failed-count {
-  font-size: 13px;
-  font-weight: var(--pix-weight-medium);
-  color: var(--pix-text-secondary);
-}
-
-.mcp-failed-count {
-  color: var(--pix-error);
-}
-
-.mcp-server-list {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.mcp-server-row {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  min-height: 24px;
-  font-size: 13px;
-  padding: 2px 0;
-}
-
-.mcp-server-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  flex-shrink: 0;
-}
-
-.mcp-server-row.connected .mcp-server-dot {
-  background: var(--pix-success);
-}
-
-.mcp-server-row.failed .mcp-server-dot {
-  background: var(--pix-error);
-}
-
-.mcp-server-block.failed {
-  border-left: 2px solid var(--pix-error-light);
-  padding-left: var(--pix-space-sm);
-}
-
-.mcp-server-error {
-  margin-top: 3px;
-  padding: var(--pix-space-xs) var(--pix-space-sm);
-  border-radius: var(--pix-radius-sm);
-  background: var(--pix-error-bg);
-  color: var(--pix-error);
-  font-size: 11px;
-  line-height: 1.45;
-  word-break: break-word;
-  white-space: pre-wrap;
-}
-
-.mcp-server-row.pending .mcp-server-dot {
-  background: var(--pix-warning);
-}
-
-.mcp-server-name {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--pix-text-primary);
-  font-weight: var(--pix-weight-medium);
-}
-
-.mcp-server-meta {
-  flex-shrink: 0;
-  color: var(--pix-text-secondary);
-}
-
-.mcp-server-row.failed .mcp-server-meta {
-  color: var(--pix-error);
-}
-
 /* ── Error card ── */
 .error-card {
   border-color: var(--pix-error-light);
@@ -761,7 +567,5 @@ watch(() => false, () => {
 .bg-task-stop-btn:hover {
   background: var(--pix-error-light);
 }
-.mcp-read-error { font-size: 13px; color: var(--pix-error); }
-.mcp-read-error button { margin-left: 8px; color: var(--pix-accent); }
 
 </style>

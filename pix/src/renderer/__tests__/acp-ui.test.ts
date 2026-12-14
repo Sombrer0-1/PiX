@@ -161,9 +161,19 @@ vi.mock("../stores/plan-store", () => ({
 }));
 
 
+const webMock = vi.hoisted(() => ({
+  settings: vi.fn(),
+  state: vi.fn(),
+}));
+
+vi.mock("../utils/web-bridge", () => ({
+  webClient: webMock,
+}));
+
 vi.mock("vue-router", () => ({
   useRoute: () => ({ query: {} }),
-  useRouter: () => ({ back: vi.fn(), push: vi.fn() }),
+  useRouter: () => ({ back: vi.fn(), push: vi.fn(), replace: vi.fn() }),
+  onBeforeRouteLeave: () => {},
 }));
 
 const vuetify = createVuetify({
@@ -175,6 +185,36 @@ let pinia: ReturnType<typeof createPinia>;
 let getSettingsMock: ReturnType<typeof vi.fn>;
 let setSettingsMock: ReturnType<typeof vi.fn>;
 let wrapper: ReturnType<typeof mount> | undefined;
+
+function preferenceFixture(extra: Record<string, unknown> = {}) {
+  return {
+    defaultProvider: null,
+    defaultModel: null,
+    defaultThinkingLevel: "xhigh",
+    defaultAcp: false,
+    takeHerEyes: { enabled: false },
+    executionMode: "approval",
+    compactEnabled: true,
+    retryEnabled: true,
+    autoResizeImages: true,
+    blockImages: false,
+    enabledModels: null,
+    transport: "auto",
+    ...extra,
+  };
+}
+
+function installWebClient(preferences: Record<string, unknown> = {}): void {
+  webMock.state.mockResolvedValue({ runs: [], session: { sessionId: "session-1" } });
+  webMock.settings.mockImplementation(async (command: { type: string; changes?: Record<string, unknown> }) => {
+    if (command.type === "get_preferences") return preferenceFixture(preferences);
+    if (command.type === "get_available_models") return { models: [] };
+    if (command.type === "get_auth_status") return {};
+    if (command.type === "get_custom_providers") return { providers: {} };
+    if (command.type === "save_preferences") return preferenceFixture({ ...preferences, ...command.changes });
+    return null;
+  });
+}
 
 function installPixApiMock(settings: Partial<GuiSettings> = {}): void {
   getSettingsMock = vi.fn().mockResolvedValue({ theme: "light", recentProjects: [], ...settings });
@@ -188,11 +228,6 @@ function installPixApiMock(settings: Partial<GuiSettings> = {}): void {
     onTodoEvent: vi.fn(() => () => {}),
     selectChatFiles: vi.fn().mockResolvedValue([]),
   } as unknown as PixApi;
-}
-
-function lastSetSettingsCall(): Partial<GuiSettings> {
-  expect(setSettingsMock).toHaveBeenCalled();
-  return setSettingsMock.mock.calls[setSettingsMock.mock.calls.length - 1][0] as Partial<GuiSettings>;
 }
 
 beforeEach(() => {
@@ -219,6 +254,7 @@ beforeEach(() => {
   planStoreMock.state.planPhase = null;
   planStoreMock.state.currentPlan = null;
   installPixApiMock();
+  installWebClient();
 });
 
 afterEach(() => {
@@ -234,7 +270,6 @@ describe("SettingsPage ACP switch", () => {
       global: {
         plugins: [pinia, vuetify],
         stubs: {
-          McpSettings: true,
           CustomProviders: true,
         },
       },
@@ -249,9 +284,17 @@ describe("SettingsPage ACP switch", () => {
     await flushPromises();
   }
 
+  async function openAdvanced(page: ReturnType<typeof mount>): Promise<void> {
+    const advanced = page.findAll("button.sidebar-item").find((button) => button.text().includes("高级"));
+    expect(advanced, "advanced section exists").toBeTruthy();
+    await advanced!.trigger("click");
+    await flushPromises();
+  }
+
   it("has 新会话默认主动压缩 independent of 自动压缩", async () => {
     const page = mountPage();
     await flushPromises();
+    await openAdvanced(page);
 
     const acpSwitch = page.get('[data-test="default-acp-switch"]');
     expect(acpSwitch.isVisible()).toBe(true);
@@ -274,18 +317,19 @@ describe("SettingsPage ACP switch", () => {
     expect(acpSwitch.find("input").element.checked).toBe(true);
 
     await clickSave(page);
-    const call = lastSetSettingsCall();
-    expect(call.defaultAcp).toBe(true);
-    expect(call).not.toHaveProperty("compactEnabled");
-
-    const piEntries = rpcMock.state.setPiSettings.mock.calls.at(-1)?.[0] as Array<{ key: string; value: unknown }>;
-    expect(piEntries.find((entry) => entry.key === "compactEnabled")?.value).toBe(false);
+    const saves = webMock.settings.mock.calls
+      .map((call) => call[0] as { type: string; changes?: { defaultAcp?: boolean; compactEnabled?: boolean } })
+      .filter((command) => command.type === "save_preferences");
+    const changes = saves.at(-1)?.changes;
+    expect(changes?.defaultAcp).toBe(true);
+    expect(changes?.compactEnabled).toBe(false);
   });
 
   it("hydrates persisted defaultAcp without changing auto-compact", async () => {
-    installPixApiMock({ defaultAcp: true });
+    installWebClient({ defaultAcp: true });
     const page = mountPage();
     await flushPromises();
+    await openAdvanced(page);
 
     expect(page.get('[data-test="default-acp-switch"]').find("input").element.checked).toBe(true);
     const autoCompact = page.findAll(".v-switch").find((el) => el.text().includes("自动压缩"));
@@ -293,13 +337,16 @@ describe("SettingsPage ACP switch", () => {
   });
 
   it("mirrors defaultAcp through the settings store", async () => {
+    installWebClient({ defaultAcp: true });
     const store = useSettingsStore();
-    getSettingsMock.mockResolvedValue({ theme: "light", recentProjects: [], defaultAcp: true });
     await store.load();
     expect(store.defaultAcp).toBe(true);
 
-    await store.save({ defaultAcp: undefined });
-    expect(setSettingsMock).toHaveBeenCalledWith({ defaultAcp: undefined });
+    await store.save({ defaultAcp: false });
+    expect(webMock.settings).toHaveBeenCalledWith(expect.objectContaining({
+      type: "save_preferences",
+      changes: { defaultAcp: false },
+    }));
   });
 });
 

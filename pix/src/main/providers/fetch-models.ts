@@ -97,6 +97,35 @@ function listingUrl(baseUrl: string): string {
 }
 
 /**
+ * Accept only http(s) bases. Userinfo is rejected before it can reach an
+ * error string or a request. The returned value is the trimmed base.
+ */
+function assertProbeBaseUrl(baseUrl: string): string {
+	const trimmed = baseUrl.trim();
+	let parsed: URL;
+	try {
+		parsed = new URL(trimmed);
+	} catch {
+		throw new ProviderModelsError("baseUrl 不是有效的 HTTP(S) 地址");
+	}
+	if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+		throw new ProviderModelsError("只允许 HTTP 或 HTTPS 地址");
+	}
+	if (parsed.username !== "" || parsed.password !== "") {
+		throw new ProviderModelsError("地址不能包含内嵌的用户名或密码");
+	}
+	return trimmed;
+}
+
+function scrubSecrets(message: string, secrets: readonly string[]): string {
+	let text = message;
+	for (const secret of secrets) {
+		if (secret !== "") text = text.split(secret).join("密钥");
+	}
+	return text;
+}
+
+/**
  * Read a reply body, refusing one that outgrows the ceiling. A declared
  * content-length is checked first so an honest server is turned away without
  * transferring anything; the accumulated total enforces the bound for a
@@ -295,8 +324,13 @@ export async function fetchProviderModels(
 	if (baseUrl === "") {
 		throw new ProviderModelsError("baseUrl 为空，请先填写 baseUrl");
 	}
-	const url = listingUrl(baseUrl);
+	const safeBase = assertProbeBaseUrl(baseUrl);
+	const url = listingUrl(safeBase);
+	// Resolve a credential template exactly once. The result is a literal and
+	// must not be fed through the template parser again.
 	const apiKey = params.apiKey === undefined ? undefined : resolveApiKeyForProbe(params.apiKey);
+	const secrets = apiKey === undefined ? [] : [apiKey];
+	const fail = (message: string): ProviderModelsError => new ProviderModelsError(scrubSecrets(message, secrets));
 
 	// Merge the caller's signal with the timeout into one controller. The
 	// caller-aborted and timed-out cases are distinguished by flags so the
@@ -326,22 +360,31 @@ export async function fetchProviderModels(
 					accept: "application/json",
 					...(apiKey === undefined ? {} : { authorization: `Bearer ${apiKey}` }),
 				},
+				// A credentialed probe must not follow a redirect: fetch would
+				// forward Authorization to the next host.
+				redirect: apiKey === undefined ? "follow" : "manual",
 				signal: controller.signal,
 			});
 		} catch (error: unknown) {
 			if (params.signal?.aborted) {
-				throw new ProviderModelsError("已取消获取模型列表");
+				throw fail("已取消获取模型列表");
 			}
 			if (timedOut) {
-				throw new ProviderModelsError(`请求 ${url} 超时（${Math.round(timeoutMs / 1000)} 秒）`);
+				throw fail(`请求 ${url} 超时（${Math.round(timeoutMs / 1000)} 秒）`);
 			}
 			// Undici reports "fetch failed" with the DNS/ETIMEDOUT code on
-			// .cause; surface it when present. Never includes the key.
+			// .cause; surface it when present. Never includes the key, headers,
+			// or a response body.
 			const cause = error instanceof Error && error.cause instanceof Error ? error.cause.message : undefined;
-			throw new ProviderModelsError(`无法连接 ${url}${cause ? `（${cause}）` : ""}`);
+			throw fail(`无法连接 ${url}${cause ? `（${scrubSecrets(cause, secrets)}）` : ""}`);
+		}
+		if (response.status >= 300 && response.status < 400) {
+			await response.body?.cancel().catch(() => {});
+			throw fail(`${url} 返回 HTTP ${response.status}，已停止重定向`);
 		}
 		if (!response.ok) {
-			throw new ProviderModelsError(
+			await response.body?.cancel().catch(() => {});
+			throw fail(
 				`${url} 返回 HTTP ${response.status}${response.status === 401 || response.status === 403 ? "；请检查 API Key 是否有效" : ""}`,
 			);
 		}
@@ -352,18 +395,19 @@ export async function fetchProviderModels(
 			// Cancellation during the body read gets the same coded failure it
 			// would have for a cancellation before the request went out.
 			if (params.signal?.aborted) {
-				throw new ProviderModelsError("已取消获取模型列表");
+				throw fail("已取消获取模型列表");
 			}
 			if (timedOut) {
-				throw new ProviderModelsError(`请求 ${url} 超时（${Math.round(timeoutMs / 1000)} 秒）`);
+				throw fail(`请求 ${url} 超时（${Math.round(timeoutMs / 1000)} 秒）`);
 			}
-			throw error;
+			if (error instanceof ProviderModelsError) throw fail(error.message);
+			throw fail("读取模型列表失败");
 		}
 		let body: unknown;
 		try {
 			body = JSON.parse(text);
 		} catch {
-			throw new ProviderModelsError(`${url} 未返回 JSON 格式的模型列表`);
+			throw fail(`${url} 未返回 JSON 格式的模型列表`);
 		}
 		return { models: readListing(body) };
 	} finally {

@@ -7,6 +7,7 @@
  * Main-answer HTML must stay equivalent to the pre-extraction build; the
  * protocol whitelist is never relaxed.
  */
+import DOMPurify from "dompurify";
 import katex from "katex";
 import { marked, type Tokens, type TokenizerAndRendererExtension } from "marked";
 
@@ -21,6 +22,12 @@ markdownRenderer.link = (href: string, title: string | null | undefined, text: s
   }
   const titleAttr = title ? ` title="${escapeHtml(title)}"` : "";
   return `<a href="${escapeHtml(safeHref)}"${titleAttr} data-external-link="true" rel="noopener noreferrer">${safeText}</a>`;
+};
+
+// marked 12 Renderer.image(href, title, text)。只留下替代文本，不写 src。
+markdownRenderer.image = (_href: string, title: string | null, text: string): string => {
+  const label = text.trim() || (title ?? "").trim() || "图片";
+  return escapeHtml(label);
 };
 
 function escapeHtml(text: string): string {
@@ -216,4 +223,53 @@ function enhanceCodeBlocks(html: string, copyButton: boolean): string {
   return html
     .replace(/<pre><code([^>]*)>/g, `<div class="code-block">${button}<pre><code$1>`)
     .replace(/<\/code><\/pre>/g, "</code></pre></div>");
+}
+
+const SAFE_LINK = /^https?:\/\//i;
+let viewHooksInstalled = false;
+
+function installViewHooks(): void {
+  if (viewHooksInstalled) return;
+  viewHooksInstalled = true;
+  DOMPurify.addHook("afterSanitizeAttributes", (node: Element) => {
+    const tag = String(node.nodeName || node.tagName || "").toUpperCase();
+    if (tag === "IMG") {
+      node.removeAttribute("src");
+      node.removeAttribute("srcset");
+      return;
+    }
+    if (tag !== "A") return;
+    const href = node.getAttribute("href") ?? "";
+    if (!SAFE_LINK.test(href.trim())) {
+      node.removeAttribute("href");
+      return;
+    }
+    node.setAttribute("target", "_blank");
+    node.setAttribute("rel", "noopener noreferrer");
+  });
+}
+
+/** 流式与最终 HTML 进入 v-html 前的同一次净化。不改 renderMarkdown 的缓存字符串。 */
+function hardenViewHtml(html: string): string {
+  return html
+    .replace(/<img\b([^>]*)>/gi, (_match, attrs: string) => {
+      const stripped = attrs.replace(/\s+srcset\s*=\s*(['"]).*?\1/gi, "").replace(/\s+src\s*=\s*(['"]).*?\1/gi, "");
+      return `<img${stripped}>`;
+    })
+    .replace(/<a\b([^>]*)>/gi, (_match, attrs: string) => {
+      const href = /href\s*=\s*(['"])(.*?)\1/i.exec(attrs)?.[2] ?? "";
+      if (!SAFE_LINK.test(href.trim())) {
+        return `<a${attrs.replace(/\s+href\s*=\s*(['"]).*?\1/i, "")}>`;
+      }
+      const rest = attrs
+        .replace(/\s+target\s*=\s*(['"]).*?\1/gi, "")
+        .replace(/\s+rel\s*=\s*(['"]).*?\1/gi, "");
+      return `<a${rest} target="_blank" rel="noopener noreferrer">`;
+    });
+}
+
+export function sanitizeViewHtml(html: string): string {
+  installViewHooks();
+  const clean = DOMPurify.sanitize(html);
+  return hardenViewHtml(typeof clean === "string" ? clean : String(clean));
 }

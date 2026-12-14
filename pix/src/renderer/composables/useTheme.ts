@@ -5,7 +5,7 @@
  * Dark theme infrastructure is in place for future expansion.
  */
 
-import { ref, watch } from "vue";
+import { ref } from "vue";
 
 export type Theme = "light";
 
@@ -22,8 +22,12 @@ export function useTheme() {
 
   // Initialize from saved preference
   function initTheme(): void {
-    const saved = localStorage.getItem("pix-theme") as Theme | null;
-    applyTheme(saved || "light");
+    try {
+      const saved = localStorage.getItem("pix-theme") as Theme | null;
+      applyTheme(saved || "light");
+    } catch {
+      applyTheme("light");
+    }
   }
 
   return {

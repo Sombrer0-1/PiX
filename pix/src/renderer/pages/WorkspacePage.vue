@@ -1,318 +1,359 @@
 <script setup lang="ts">
-/**
- * Workspace Page — single-agent three-panel layout.
- */
-import { computed, onMounted, onUnmounted, ref } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
+import { storeToRefs } from "pinia";
 import { useRouter } from "vue-router";
-import { useSessionStore } from "../stores/session-store";
-import { useRpc } from "../composables/useRpc";
-import { subscribeLiveSessions, unsubscribeLiveSessions } from "../composables/useLiveSessions";
-import { useProjectStore } from "../stores/project-store";
-import { useAuthStore } from "../stores/auth-store";
-import AppLayout from "../components/layout/AppLayout.vue";
-import LeftPanel from "../components/layout/LeftPanel.vue";
-import CenterPanel from "../components/layout/CenterPanel.vue";
-import RightPanel from "../components/layout/RightPanel.vue";
-import { toPlain } from "../utils/plain";
-import type { AgentMessage, RequestUserInputDismissal, RequestUserInputRequest } from "@/types/rpc";
+import { TERMINAL_PHASES, WEB_LIMITS, type RunPhase } from "@shared/web-api";
+import { useWebStore } from "../stores/web-store";
+import { formatRelativeDay } from "../utils/relative-day";
+import WritingComposer from "../components/input/WritingComposer.vue";
+import WritingTranscript from "../components/session/WritingTranscript.vue";
 
 const router = useRouter();
-const sessionStore = useSessionStore();
-const projectStore = useProjectStore();
-const authStore = useAuthStore();
-const rpc = useRpc();
-
-let unsubscribeEvent: (() => void) | null = null;
-let unsubscribeUserInput: (() => void) | null = null;
-let unsubscribeUserInputDismissed: (() => void) | null = null;
-let userInputSubscriptionToken = 0;
-let userInputEventRevision = 0;
-
-const pendingUserInput = ref<RequestUserInputRequest | null>(null);
-const userInputAnswers = ref<Record<string, string>>({});
-const currentQuestionIndex = ref(0);
-const currentAnswer = ref("");
-const subscriptionsReady = ref(false);
-const startupError = ref<string | null>(null);
-
-const currentQuestion = computed(() => {
-  const req = pendingUserInput.value;
-  if (!req || currentQuestionIndex.value >= req.questions.length) return null;
-  return req.questions[currentQuestionIndex.value];
-});
-
-const totalQuestions = computed(() => pendingUserInput.value?.questions.length ?? 0);
-
-const answeredSummary = computed(() => {
-  const req = pendingUserInput.value;
-  if (!req) return [];
-  return req.questions.map((q, i) => ({
-    field: q.header,
-    value: userInputAnswers.value[q.id] || "",
-    checked: !!userInputAnswers.value[q.id]?.trim(),
-    index: i,
-  }));
-});
-
-function openUserInputRequest(request: RequestUserInputRequest): void {
-  pendingUserInput.value = request;
-  currentQuestionIndex.value = 0;
-  const next: Record<string, string> = {};
-  for (const question of request.questions) {
-    next[question.id] = "";
-  }
-  userInputAnswers.value = next;
-  currentAnswer.value = "";
-}
-
-async function respondUserInput(cancelled = false): Promise<void> {
-  const request = pendingUserInput.value;
-  if (!request) return;
-  const response = {
-    id: request.id,
-    answers: { ...userInputAnswers.value },
-    cancelled,
-  };
-  pendingUserInput.value = null;
-  userInputAnswers.value = {};
-  currentQuestionIndex.value = 0;
-  currentAnswer.value = "";
-  try {
-    await rpc.sendCommand({ type: "respond_user_input", response });
-  } catch (err) {
-    console.error("[WorkspacePage] Failed to respond to user input:", err);
-  }
-}
-
-function discardUserInput(): void {
-  pendingUserInput.value = null;
-  userInputAnswers.value = {};
-  currentQuestionIndex.value = 0;
-  currentAnswer.value = "";
-}
-
-function advanceToNextQuestion(): void {
-  const question = currentQuestion.value;
-  if (!question) return;
-  userInputAnswers.value[question.id] = currentAnswer.value.trim();
-  currentAnswer.value = "";
-  if (currentQuestionIndex.value < totalQuestions.value - 1) {
-    currentQuestionIndex.value++;
-    const nextQ = pendingUserInput.value!.questions[currentQuestionIndex.value];
-    currentAnswer.value = userInputAnswers.value[nextQ.id] || "";
-  } else {
-    void respondUserInput(false);
-  }
-}
-
-function jumpToQuestion(index: number): void {
-  const curQ = currentQuestion.value;
-  if (curQ) {
-    userInputAnswers.value[curQ.id] = currentAnswer.value.trim();
-  }
-  currentQuestionIndex.value = index;
-  const targetQ = pendingUserInput.value!.questions[index];
-  currentAnswer.value = userInputAnswers.value[targetQ.id] || "";
-}
-
-function cancelClarification(): void {
-  void respondUserInput(true);
-}
-
-async function syncWorkspaceState(options: { loadMessagesIfEmpty?: boolean } = {}): Promise<void> {
-  await Promise.all([rpc.refreshState(), rpc.refreshSessionStats()]);
-  await projectStore.listSessions();
-  projectStore.syncCurrentSession(
-    rpc.sessionState.value?.sessionFile,
-    rpc.sessionState.value?.sessionId,
-  );
-  if (options.loadMessagesIfEmpty && sessionStore.displayBlocks.length === 0) {
-    const messages = await rpc.getMessages();
-    if (Array.isArray(messages) && messages.length > 0) {
-      sessionStore.loadMessages(messages as AgentMessage[]);
-    }
-  }
-}
-
-function clearSessionSubscriptions(): void {
-  userInputSubscriptionToken++;
-  unsubscribeEvent?.();
-  unsubscribeEvent = null;
-  unsubscribeUserInput?.();
-  unsubscribeUserInput = null;
-  unsubscribeUserInputDismissed?.();
-  unsubscribeUserInputDismissed = null;
-}
-
-function subscribeToEvents(): void {
-  clearSessionSubscriptions();
-  const token = ++userInputSubscriptionToken;
-
-  const onUserInputRequest = (request: RequestUserInputRequest): void => {
-    userInputEventRevision++;
-    if (pendingUserInput.value && pendingUserInput.value.id === request.id) return;
-    if (pendingUserInput.value) discardUserInput();
-    openUserInputRequest(request);
-  };
-
-  const onUserInputDismissed = (event: RequestUserInputDismissal): void => {
-    userInputEventRevision++;
-    if (pendingUserInput.value && pendingUserInput.value.id === event.id) {
-      discardUserInput();
-    }
-  };
-
-  unsubscribeEvent = window.pixApi.onPiEvent((event) => {
-    sessionStore.addEvent(event);
-    const shouldRefreshSessions =
-      event.type === "agent_start" ||
-      event.type === "agent_end" ||
-      event.type === "session_info_changed" ||
-      (event.type === "message_end" && event.message.role === "user");
-    if (shouldRefreshSessions) void syncWorkspaceState();
+const store = useWebStore();
+const { state, sessions, connection, error, submitting, hasMoreSessions } = storeToRefs(store);
+const collapsed = ref(false);
+const drawerOpen = ref(false);
+const query = ref("");
+const switchHint = ref("");
+const renaming = ref(false);
+const titleDraft = ref("");
+const nameInput = ref<HTMLInputElement | null>(null);
+const menuButton = ref<HTMLButtonElement | null>(null);
+const newButton = ref<HTMLButtonElement | null>(null);
+const terminalPhases = new Set<RunPhase>(TERMINAL_PHASES);
+const currentId = computed(() => state.value?.session.sessionId);
+const empty = computed(() => !state.value?.runs.length && !state.value?.pending);
+const busy = computed(() => submitting.value || state.value?.runs.some((run) => !terminalPhases.has(run.phase)));
+const title = computed(() => state.value?.session.sessionName
+  || sessions.value.find((row) => row.id === currentId.value)?.title
+  || (empty.value ? "新对话" : "写作助手"));
+const modelName = computed(() => state.value?.session.model?.id || "配置模型");
+const visibleRows = computed(() => {
+  const filter = query.value.trim().toLocaleLowerCase();
+  let lastDay = "";
+  return sessions.value.filter((row) => row.title.toLocaleLowerCase().includes(filter)).map((row) => {
+    const day = formatRelativeDay(Date.parse(row.modified));
+    const label = lastDay === day ? "" : day;
+    lastDay = day;
+    return { ...row, label };
   });
-  unsubscribeUserInput = window.pixApi.onUserInputRequest((request) => {
-    onUserInputRequest(request);
-  });
-  unsubscribeUserInputDismissed = window.pixApi.onUserInputDismissed((event) => {
-    onUserInputDismissed(event);
-  });
+});
 
-  const snapshotRevision = userInputEventRevision;
-  window.pixApi
-    .getPendingUserInputRequest()
-    .then((request) => {
-      if (userInputSubscriptionToken !== token) return;
-      if (userInputEventRevision !== snapshotRevision) return;
-      if (request) onUserInputRequest(request);
-    })
-    .catch((err: unknown) => {
-      console.error("[WorkspacePage] Failed to query pending user input request:", err);
-    });
+watch(currentId, () => {
+  renaming.value = false;
+  switchHint.value = "";
+});
+watch(busy, (value) => {
+  if (!value) switchHint.value = "";
+});
+
+function goSettings(section?: "model" | "auth"): void {
+  drawerOpen.value = false;
+  void router.push({ path: "/settings", query: section ? { section } : {} });
 }
 
-onMounted(async () => {
-  void toPlain(projectStore.currentProject);
-  if (!rpc.isConnected.value) {
-    const attached = await rpc.attachToRunningSession();
-    if (!attached) {
-      await router.push("/");
-      return;
-    }
+async function toggleDrawer(): Promise<void> {
+  drawerOpen.value = !drawerOpen.value;
+  await nextTick();
+  (drawerOpen.value ? newButton : menuButton).value?.focus();
+}
+
+function handleResize(): void {
+  if (window.innerWidth > 760) drawerOpen.value = false;
+}
+
+onMounted(() => window.addEventListener("resize", handleResize));
+onUnmounted(() => window.removeEventListener("resize", handleResize));
+
+async function onSelect(id: string | null): Promise<void> {
+  if (busy.value) {
+    switchHint.value = "请先停止或等这次完成";
+    if (drawerOpen.value) await toggleDrawer();
+    return;
   }
+  switchHint.value = "";
+  drawerOpen.value = false;
+  query.value = "";
+  await store.select(id);
+}
 
-  await authStore.refreshStatus().catch(() => {});
-  await syncWorkspaceState({ loadMessagesIfEmpty: true });
-  subscribeLiveSessions();
-  subscribeToEvents();
-  subscriptionsReady.value = true;
-});
+async function startRename(): Promise<void> {
+  titleDraft.value = title.value;
+  renaming.value = true;
+  await nextTick();
+  nameInput.value?.select();
+}
 
-onUnmounted(() => {
-  subscriptionsReady.value = false;
-  clearSessionSubscriptions();
-  unsubscribeLiveSessions();
-  if (pendingUserInput.value) void respondUserInput(true);
-});
+async function saveName(): Promise<void> {
+  if (!titleDraft.value.trim()) return;
+  await store.rename(titleDraft.value.trim());
+  if (title.value === titleDraft.value.trim()) renaming.value = false;
+}
+
+function logout(): void {
+  if (store.hasDrafts && !window.confirm("退出会清除这个标签页里所有对话的未发送草稿。确定退出吗？")) return;
+  void store.logout();
+}
 </script>
 
 <template>
-  <div class="workspace-page">
-    <div v-if="startupError" class="startup-error-banner" role="alert">
-      <span class="startup-error-icon">
-        <v-icon icon="mdi-alert-circle-outline" size="16" />
-      </span>
-      <span class="startup-error-text">启动失败：{{ startupError }}</span>
-      <button class="startup-error-btn" type="button" @click="startupError = null">关闭</button>
-    </div>
-    <AppLayout>
-    <template #left>
-      <LeftPanel />
-    </template>
-    <template #center="{ toggleLeft, toggleRight, leftOpen, rightOpen, reserveWindowControls }">
-      <CenterPanel
-        :left-open="leftOpen"
-        :right-open="rightOpen"
-        :reserve-window-controls="reserveWindowControls"
-        @toggle-left="toggleLeft"
-        @toggle-right="toggleRight"
-        :pending-user-input="pendingUserInput"
-        :current-question-index="currentQuestionIndex"
-        :current-answer="currentAnswer"
-        :current-question="currentQuestion"
-        :total-questions="totalQuestions"
-        :answered-summary="answeredSummary"
-        @update:current-answer="currentAnswer = $event"
-        @advance-question="advanceToNextQuestion"
-        @jump-to-question="jumpToQuestion"
-        @cancel-clarification="cancelClarification"
-      />
-    </template>
-    <template #right>
-      <RightPanel />
-    </template>
-    </AppLayout>
+  <div class="writing-room" :class="{ collapsed }" @keydown.esc="drawerOpen && toggleDrawer()">
+    <aside class="session-list" :class="{ open: drawerOpen }" aria-label="对话列表">
+      <div class="brand-row">
+        <div class="pix-brand">
+          <img src="../assets/pix-mark.svg" alt="" width="37" height="37" />
+          <span>PiX <small>Lite</small></span>
+        </div>
+        <button class="icon-btn desktop" type="button" aria-label="收起侧栏" title="收起侧栏" @click="collapsed = true">
+          <i class="mdi mdi-view-sidebar-outline" aria-hidden="true"></i>
+        </button>
+        <button class="icon-btn mobile" type="button" aria-label="关闭对话列表" @click="toggleDrawer">
+          <i class="mdi mdi-close" aria-hidden="true"></i>
+        </button>
+      </div>
+      <button ref="newButton" class="new-chat" type="button" @click="onSelect(null)">
+        <i class="mdi mdi-plus" aria-hidden="true"></i>新对话
+      </button>
+      <label v-if="sessions.length || query" class="search">
+        <i class="mdi mdi-magnify" aria-hidden="true"></i>
+        <input v-model="query" type="search" placeholder="搜索对话" aria-label="搜索对话" />
+      </label>
+      <h2 class="history-heading">最近对话</h2>
+      <nav class="history" aria-label="最近对话">
+        <p v-if="!sessions.length" class="no-history">开始写作后，您可以在这里找回之前的对话。</p>
+        <p v-else-if="!visibleRows.length" class="no-history">没有找到相关对话</p>
+        <template v-for="row in visibleRows" :key="row.id">
+          <p v-if="row.label" class="day">{{ row.label }}</p>
+          <button
+            class="session-item" type="button" :title="row.title"
+            :data-session-id="row.id" :aria-current="row.id === currentId ? 'true' : undefined"
+            @click="onSelect(row.id)"
+          >
+            <i class="mdi mdi-chat-outline" aria-hidden="true"></i>
+            <span>{{ row.title }}</span>
+          </button>
+        </template>
+        <button v-if="hasMoreSessions" class="more" type="button" @click="store.loadMoreSessions()">加载更多对话</button>
+      </nav>
+      <div class="side-footer">
+        <button type="button" class="settings" @click="goSettings()"><i class="mdi mdi-cog-outline" aria-hidden="true"></i>设置</button>
+        <button class="icon-btn" type="button" title="退出登录" aria-label="退出登录" @click="logout">
+          <i class="mdi mdi-logout" aria-hidden="true"></i>
+        </button>
+      </div>
+    </aside>
+    <button v-if="drawerOpen" class="drawer-backdrop" type="button" tabindex="-1" aria-label="收起对话列表" @click="toggleDrawer"></button>
+    <main class="writing-main" :inert="drawerOpen">
+      <header class="room-bar">
+        <button ref="menuButton" class="icon-btn mobile" type="button" aria-label="打开对话列表" :aria-expanded="drawerOpen" @click="toggleDrawer">
+          <i class="mdi mdi-menu" aria-hidden="true"></i>
+        </button>
+        <button v-if="collapsed" class="icon-btn desktop" type="button" aria-label="展开侧栏" @click="collapsed = false">
+          <i class="mdi mdi-view-sidebar-outline" aria-hidden="true"></i>
+        </button>
+        <form v-if="renaming" class="rename" @submit.prevent="saveName" @keydown.esc.stop="renaming = false">
+          <input ref="nameInput" v-model="titleDraft" aria-label="对话名称" :maxlength="WEB_LIMITS.sessionNameMaxCodePoints" />
+          <button class="icon-btn" type="submit" aria-label="保存名称" :disabled="!titleDraft.trim()"><i class="mdi mdi-check" aria-hidden="true"></i></button>
+          <button class="icon-btn" type="button" aria-label="取消改名" @click="renaming = false"><i class="mdi mdi-close" aria-hidden="true"></i></button>
+        </form>
+        <template v-else>
+          <h1 :title="title">{{ title }}</h1>
+          <button v-if="state?.session.head && !busy" type="button" class="icon-btn rename-btn" aria-label="修改对话名称" title="修改对话名称" @click="startRename">
+            <i class="mdi mdi-pencil-outline" aria-hidden="true"></i>
+          </button>
+          <button type="button" class="model-btn" :title="state?.mock ? '本地演示，不会调用真实模型' : modelName" @click="goSettings('model')">
+            <span class="dot" :class="{ amber: state?.mock || !state?.session.modelReady }"></span>
+            <span class="model-name">{{ state?.mock ? "本地演示" : modelName }}</span>
+            <i class="mdi mdi-chevron-down" aria-hidden="true"></i>
+          </button>
+        </template>
+        <button class="mobile icon-btn" type="button" aria-label="新对话" @click="onSelect(null)">
+          <i class="mdi mdi-square-edit-outline" aria-hidden="true"></i>
+        </button>
+      </header>
+      <div v-if="state?.mock" class="notice demo" role="status">本地演示，不会调用真实模型。</div>
+      <div v-if="connection === 'offline'" class="notice" role="status">
+        实时连接已断开，正在重连。
+        <button type="button" @click="store.sync()">刷新状态</button>
+      </div>
+      <div v-if="error || switchHint" class="notice error" role="alert">
+        <span>{{ error || switchHint }}</span>
+        <button type="button" class="icon-btn" aria-label="关闭提示" @click="error = null; switchHint = ''"><i class="mdi mdi-close" aria-hidden="true"></i></button>
+      </div>
+      <div class="writing-stage" :class="{ empty }">
+        <div v-if="empty" class="welcome">
+          <img src="../assets/writing-desk.svg" alt="" />
+          <h2>今天想写点什么？</h2>
+        </div>
+        <WritingTranscript
+          v-else :key="currentId" :runs="state?.runs ?? []" :before="state?.before ?? null"
+          @download="store.download" @earlier="store.loadEarlier" @revise="store.revise"
+        />
+        <div v-if="state && !state.session.modelReady" class="model-notice">
+          <i class="mdi mdi-information-outline" aria-hidden="true"></i>
+          <span>可以先写草稿，配置模型后再发送。</span>
+          <button type="button" @click="goSettings('model')">配置模型<i class="mdi mdi-arrow-right" aria-hidden="true"></i></button>
+        </div>
+        <WritingComposer />
+      </div>
+    </main>
   </div>
 </template>
 
-
 <style scoped>
-.workspace-page {
+.writing-room {
   display: flex;
-  flex-direction: column;
   height: 100%;
-}
-
-/* The child AppLayout keeps its own height:100% rule; as a flex item it is
-   shrunk by the banner instead of overflowing. */
-.workspace-page > .app-layout {
-  flex: 1 1 0;
   min-height: 0;
-  height: auto;
+  background: var(--pix-bg-app);
 }
-
-.startup-error-banner {
-  display: flex;
-  align-items: center;
-  gap: var(--pix-space-sm);
-  margin: calc(var(--pix-window-controls-height) + 4px) 12px 0;
-  padding: var(--pix-space-sm) var(--pix-space-md);
-  border: 1px solid var(--pix-error-light);
-  border-radius: var(--pix-radius-lg);
-  background: var(--pix-error-bg);
-  color: var(--pix-error);
-  flex-shrink: 0;
-}
-
-.startup-error-icon {
+button { font-size: 16px; }
+.icon-btn, .new-chat, .settings, .model-btn, .session-item, .search {
   display: inline-flex;
   align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  border-radius: 10px;
+}
+.icon-btn {
+  width: 44px;
+  justify-content: center;
+  color: var(--pix-text-muted);
   flex-shrink: 0;
 }
-
-.startup-error-text {
-  flex: 1;
+.icon-btn:hover, .session-item:hover, .settings:hover, .model-btn:hover {
+  color: var(--pix-accent-hover);
+  background: #1b553012;
+}
+.session-list {
+  display: flex;
+  flex: 0 0 var(--pix-left-width);
+  flex-direction: column;
+  gap: 12px;
   min-width: 0;
-  font-size: var(--pix-text-sm);
-  line-height: var(--pix-leading-base);
-  word-break: break-word;
-  white-space: pre-wrap;
+  min-height: 0;
+  padding: 16px 17px 12px;
+  background: var(--pix-bg-left);
+  border-right: 1px solid var(--pix-border-light);
 }
-
-.startup-error-btn {
+.brand-row, .side-footer, .room-bar, .rename, .notice, .model-notice {
+  display: flex;
+  align-items: center;
+}
+.brand-row { padding: 2px 0 12px 5px; justify-content: space-between; }
+.new-chat {
+  gap: 8px;
+  padding: 0 16px;
+  min-height: 48px;
+  color: white;
+  background: var(--pix-accent);
+  font-weight: 600;
+  font-size: 17px;
+  box-shadow: 0 2px 4px #1d493f12;
+}
+.new-chat:hover { background: var(--pix-accent-hover); }
+.search {
+  padding: 0 12px;
+  gap: 9px;
+  color: var(--pix-text-muted);
+  border: 1px solid #dbe2da;
+  background: #ffffff87;
+}
+.search:focus-within { border-color: var(--pix-border-focus); }
+.search input { flex: 1; width: 0; outline: none; font-size: 16px; }
+.history-heading { margin: 14px 10px 0; font-size: 15px; font-weight: 600; color: var(--pix-text-secondary); }
+.history { flex: 1; min-height: 0; overflow-y: auto; }
+.no-history { margin: 0 10px; color: var(--pix-text-muted); font-size: 15px; line-height: 1.8; }
+.day { color: var(--pix-text-muted); margin: 18px 10px 6px; font-size: 14px; }
+.day:first-child { margin-top: 0; }
+.session-item { width: 100%; padding: 0 11px; margin-bottom: 3px; font-size: 16px; color: #33483e; }
+.session-item[aria-current] { background: #dce9df; color: var(--pix-accent-hover); font-weight: 600; }
+.session-item .mdi { font-size: 18px; opacity: .8; }
+.session-item span, .model-name, h1 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.more { width: 100%; min-height: 44px; color: var(--pix-accent); }
+.side-footer { gap: 10px; padding-top: 10px; border-top: 1px solid #d9e0d7; }
+.settings { flex: 1; padding: 0 11px; color: var(--pix-text-secondary); }
+.writing-main, .writing-stage {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+}
+.room-bar { min-height: 68px; padding: 8px clamp(16px, 3vw, 38px); gap: 6px; }
+h1 { font-size: 18px; font-weight: 600; color: var(--pix-text-secondary); }
+.rename { width: min(100%, 600px); min-width: 0; }
+.rename input { flex: 1; min-width: 0; background: white; border-radius: 8px; padding: 8px; font-size: 17px; border: 1px solid var(--pix-border); }
+.rename-btn .mdi { font-size: 18px; }
+.model-btn { margin-left: auto; gap: 9px; padding: 0 10px; color: var(--pix-text-secondary); min-width: 0; max-width: 42%; font-size: 15px; }
+.model-btn .mdi { font-size: 18px; }
+.dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: #3d926c; }
+.dot.amber { background: #ce8d30; }
+.notice, .model-notice {
+  align-self: center;
   flex-shrink: 0;
-  padding: 3px 10px;
-  border: 1px solid var(--pix-error-light);
-  border-radius: var(--pix-radius-md);
-  background: rgba(255, 255, 255, 0.8);
-  color: var(--pix-error);
-  font-size: var(--pix-text-xs);
-  font-weight: var(--pix-weight-medium);
-  font-family: var(--pix-font-ui);
-  cursor: pointer;
+  gap: 9px;
+  width: min(calc(100% - 2 * var(--pix-gutter)), var(--pix-reading));
+  min-height: 44px;
+  padding: 2px 10px 2px 14px;
+  border-radius: 12px;
+  font-size: 15px;
+  background: #fbf1db;
+  color: #815216;
+  overflow-wrap: anywhere;
 }
-
-.startup-error-btn:hover {
-  background: #ffffff;
+.notice.error { color: var(--pix-error); background: var(--pix-error-bg); max-height: 26vh; overflow: auto; }
+.notice.demo { background: transparent; min-height: 26px; justify-content: center; margin-bottom: 6px; }
+.notice button, .model-notice button { margin-left: auto; font-weight: 600; min-height: 44px; flex: none; color: inherit; }
+.model-notice { margin-bottom: 12px; background: var(--pix-accent-light); color: var(--pix-accent-hover); }
+.model-notice button { display: inline-flex; align-items: center; gap: 3px; }
+.model-notice button .mdi { font-size: 17px; }
+.writing-stage.empty { overflow-y: auto; padding: 12px 0 clamp(36px, 11vh, 120px); }
+.empty > * { flex-shrink: 0; }
+.empty .welcome { text-align: center; margin: auto auto 30px; }
+.empty .welcome img { width: clamp(190px, 34vh, 282px); display: block; margin: 0 auto 16px; }
+.empty .welcome h2 {
+  font: 700 clamp(32px, 3.2vw, 42px)/1.4 var(--pix-font-book);
+  letter-spacing: .04em;
+  color: #183e34;
+  padding-left: .4em;
+}
+.empty .writing-composer { margin-bottom: auto; }
+.mobile, .drawer-backdrop { display: none; }
+@media (min-width: 761px) {
+  .collapsed .session-list { display: none; }
+}
+@media (min-width: 761px) and (max-width: 980px) {
+  .session-list { flex-basis: 225px; padding-inline: 12px; }
+}
+@media (max-width: 760px) {
+  .desktop { display: none; }
+  .mobile { display: inline-flex; }
+  .room-bar { min-height: 56px; padding: 6px 8px; gap: 3px; }
+  .model-btn { font-size: 14px; gap: 4px; max-width: 36%; padding: 0 4px; }
+  h1 { font-size: 17px; flex-shrink: 2; }
+  .session-list { display: none; position: fixed; z-index: 30; inset: 0 auto 0 0; width: min(87vw, 300px); box-shadow: var(--pix-shadow-lg); }
+  .session-list.open { display: flex; }
+  .drawer-backdrop { display: block; position: fixed; z-index: 20; inset: 0; border: 0; background: #132c2455; }
+  .empty .welcome { margin-bottom: 22px; }
+  .empty .welcome img { width: min(61vw, 236px); margin-bottom: 12px; }
+  .empty .welcome h2 { font-size: clamp(26px, 7.5vw, 32px); }
+  .notice, .model-notice { font-size: 14px; }
+  .model-notice > .mdi { display: none; }
+}
+@media (max-height: 620px) {
+  .empty .welcome img { width: 156px; margin-bottom: 6px; }
+  .empty .welcome { margin-bottom: 16px; }
+  .empty .welcome h2 { font-size: 27px; }
+  .writing-stage.empty { padding-block: 8px 14px; }
+}
+@media (max-height: 470px) {
+  .session-list { gap: 5px; padding-block: 6px; }
+  .brand-row { padding-block: 0; }
+  .history-heading { display: none; }
+  .side-footer { padding-top: 0; }
+  .empty .welcome img { display: none; }
+  .empty .welcome { margin: 0 auto 12px; }
+  .room-bar { min-height: 48px; padding-block: 2px; }
 }
 </style>

@@ -13,12 +13,13 @@
  */
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { mount } from "@vue/test-utils";
+import { flushPromises, mount } from "@vue/test-utils";
 import AgentMessageView from "../components/session/AgentMessageView.vue";
-import { renderMarkdown } from "../utils/markdown";
+import { renderMarkdown, sanitizeViewHtml } from "../utils/markdown";
+import type * as Markdown from "../utils/markdown";
 
 vi.mock("../utils/markdown", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../utils/markdown")>();
+  const actual = await importOriginal<typeof Markdown>();
   return { ...actual, renderMarkdown: vi.fn(actual.renderMarkdown) };
 });
 
@@ -45,7 +46,7 @@ describe("DOM structure", () => {
     const body = wrapper.find(".agent-block > .agent-content.markdown-body");
     expect(body.exists()).toBe(true);
     expect(body.classes()).toContain("streaming");
-    expect(body.element.innerHTML).toBe(renderMarkdown(content));
+    expect(body.element.innerHTML).toBe(sanitizeViewHtml(renderMarkdown(content)));
     // The copy button markup (delegated click handling) is part of the HTML.
     expect(body.element.innerHTML).toContain("code-copy-btn");
   });
@@ -86,6 +87,62 @@ describe("markdown memoization", () => {
     await wrapper.setProps({ content: "second" });
     expect(renderMarkdownSpy).toHaveBeenCalledTimes(2);
     // The DOM follows the new content.
-    expect(wrapper.find(".agent-content").element.innerHTML).toBe(renderMarkdown("second"));
+    expect(wrapper.find(".agent-content").element.innerHTML).toBe(sanitizeViewHtml(renderMarkdown("second")));
+  });
+});
+
+describe("sanitized view", () => {
+  it("renders the purified DOM and drops malicious HTML and fake file links", () => {
+    const content = [
+      '<script>alert(1)</script><img src="https://evil.test/x.png" onerror="alert(1)">',
+      "",
+      "![内部图](file:///C:/secret.png)",
+      "",
+      "[发言稿.docx](file:///C:/secret/发言稿.docx)",
+      "",
+      "[点我](javascript:alert(1))",
+      "",
+      "[说明](https://example.com/a)",
+    ].join("\n");
+    wrapper = mount(AgentMessageView, { props: { content, isStreaming: false } });
+    const body = wrapper.get(".agent-content");
+    const html = body.element.innerHTML;
+    expect(html).toBe(sanitizeViewHtml(renderMarkdown(content)));
+    expect(body.find("script").exists()).toBe(false);
+    expect(body.find("img").exists()).toBe(false);
+    expect(body.find("a[href^='file:']").exists()).toBe(false);
+    expect(body.find("a[href^='javascript:']").exists()).toBe(false);
+    expect(html).toContain("内部图");
+    expect(html).not.toContain("file:");
+    const safe = body.get("a[href='https://example.com/a']");
+    expect(safe.attributes("target")).toBe("_blank");
+    expect(safe.attributes("rel")).toContain("noopener");
+    expect(safe.attributes("rel")).toContain("noreferrer");
+  });
+
+  it("copies the displayed article without Markdown syntax or button labels", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    wrapper = mount(AgentMessageView, {
+      props: { content: "# 家书\n\n亲爱的**妈妈**，见字如面。", isStreaming: false },
+    });
+    await wrapper.get(".copy-answer").trigger("click");
+    await flushPromises();
+    expect(writeText).toHaveBeenCalledWith(expect.stringMatching(/^家书\s+亲爱的妈妈，见字如面。$/));
+    expect(wrapper.get(".copy-answer").text()).toBe("已复制");
+  });
+
+  it("copies a code block from this component", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    wrapper = mount(AgentMessageView, {
+      props: { content: "```js\nconst a = 1;\n```", isStreaming: false },
+    });
+    await wrapper.get(".code-copy-btn").trigger("click");
+    await flushPromises();
+    expect(writeText).toHaveBeenCalledWith(expect.stringContaining("const a = 1"));
   });
 });

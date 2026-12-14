@@ -1,212 +1,69 @@
 <script setup lang="ts">
-/**
- * Home Page (lite web)
- */
-import { ref, onMounted, computed } from "vue";
-import { useRouter } from "vue-router";
-import { useSettingsStore } from "../stores/settings-store";
-import { useProjectStore } from "../stores/project-store";
-import { useSessionStore } from "../stores/session-store";
-import { useRpc } from "../composables/useRpc";
-import ProjectOpenDialog from "../components/project/ProjectOpenDialog.vue";
-import { toPlain } from "../utils/plain";
-import { formatRelativeDay } from "../utils/relative-day";
-import { mapDesktopApiError } from "../utils/desktop-api";
-import type { ProjectInfo, ProjectLocation, ProjectLocationInput } from "@/types/session";
+import { computed, ref } from "vue";
+import { useWebStore } from "../stores/web-store";
 
-const router = useRouter();
-const settingsStore = useSettingsStore();
-const projectStore = useProjectStore();
-const sessionStore = useSessionStore();
-const rpc = useRpc();
+const store = useWebStore();
+const token = ref("");
+const busy = ref(false);
+const reveal = ref(false);
+const localError = ref("");
+const visibleError = computed(() => localError.value || store.error || "");
+const connecting = computed(() => busy.value || store.connection === "checking");
 
-const piDetection = ref<{ found: boolean; path: string; note?: string } | null>(null);
-const piDetecting = ref(true);
-const showOpenDialog = ref(false);
-const opening = ref(false);
-const openError = ref<string | null>(null);
-const bootError = ref<string | null>(null);
-
-onMounted(async () => {
-  bootError.value = null;
-  piDetecting.value = true;
-  try {
-    await projectStore.loadSettings();
-    await settingsStore.load();
-  } catch (err) {
-    bootError.value = mapDesktopApiError(err, "应用启动失败，无法连接后端");
-  }
-  try {
-    piDetection.value = await settingsStore.detectPi();
-  } catch {
-    piDetection.value = { found: true, path: "direct", note: "进程内直连" };
-  } finally {
-    piDetecting.value = false;
-  }
-});
-
-const recentProjects = computed(() => projectStore.recentProjects);
-const defaultCwd = computed(() => {
-  const first = recentProjects.value[0];
-  return first?.path || processCwdFallback();
-});
-
-function processCwdFallback(): string {
-  return "/workspace";
-}
-
-const piStatusLabel = computed(() => {
-  if (piDetecting.value) return "正在连接后端…";
-  if (piDetection.value?.found) return piDetection.value.note || "后端已就绪";
-  return "后端未就绪";
-});
-
-function formatDate(ts: number): string {
-  return formatRelativeDay(ts);
-}
-
-function openProject(): void {
-  openError.value = null;
-  showOpenDialog.value = true;
-}
-
-async function resolveAndEnter(input: ProjectLocationInput): Promise<void> {
-  opening.value = true;
-  openError.value = null;
-  try {
-    const resolved = await window.pixApi.resolveProjectLocation(toPlain(input));
-    if (!resolved.success || !resolved.location) {
-      openError.value = resolved.error || "无法解析工作目录";
-      return;
-    }
-    await enterWorkspace(resolved.location);
-  } catch (err) {
-    openError.value = mapDesktopApiError(err, "打开项目失败");
-  } finally {
-    opening.value = false;
-  }
-}
-
-async function handleOpenLocation(input: ProjectLocationInput): Promise<void> {
-  await resolveAndEnter(input);
-  if (!openError.value) {
-    showOpenDialog.value = false;
-  }
-}
-
-async function openRecentProject(project: ProjectInfo): Promise<void> {
-  const physicalPath = project.physicalPath || project.path;
-  await resolveAndEnter({
-    environment: { kind: "windows" },
-    physicalPath,
-    logicalPath: physicalPath,
-  });
-}
-
-async function enterWorkspace(location: ProjectLocation): Promise<void> {
-  await projectStore.openProject(toPlain(location), { loadSessions: false });
-
-  const started = await rpc.startRuntime(toPlain(location));
-  if (!started) {
-    openError.value = "启动 Agent 运行时失败";
+async function onSubmit(): Promise<void> {
+  if (connecting.value) return;
+  const value = token.value.trim();
+  if (!value) {
+    localError.value = "请输入访问口令";
     return;
   }
-  sessionStore.clearSession();
-  await router.push("/workspace");
-}
-
-async function removeRecent(project: ProjectInfo, ev: Event): Promise<void> {
-  ev.stopPropagation();
-  await projectStore.removeRecentProject(project);
+  token.value = "";
+  reveal.value = false;
+  localError.value = "";
+  busy.value = true;
+  try {
+    await store.login(value);
+  } finally {
+    busy.value = false;
+  }
 }
 </script>
 
 <template>
-  <div class="home-page">
-    <div class="home-container-wrapper">
-      <div class="home-container">
-        <header class="home-header">
-          <div class="home-logo">Pi</div>
-          <div class="home-heading">
-            <h1 class="home-title">PiX Lite</h1>
-            <p class="home-subtitle">单 Agent 人机协作</p>
-          </div>
-        </header>
-
-        <div class="home-card">
-          <div class="pi-status-row" role="status">
-            <span class="pi-status-dot" :class="{ ready: !!piDetection?.found, detecting: piDetecting }"></span>
-            <span>{{ piStatusLabel }}</span>
-          </div>
-
-          <p v-if="bootError" class="home-error" role="alert">加载失败：{{ bootError }}</p>
-          <p v-if="opening" class="home-opening" role="status">正在打开项目…</p>
-
-          <div class="home-actions">
-            <v-btn
-              class="open-project-btn"
-              variant="flat"
-              color="primary"
-              size="large"
-              block
-              prepend-icon="mdi-folder-open-outline"
-              :loading="opening"
-              :disabled="opening || piDetecting"
-              @click="openProject"
-            >
-              打开工作目录
-            </v-btn>
-          </div>
-        </div>
-
-        <section v-if="recentProjects.length > 0" class="home-section">
-          <h2 class="section-title">最近项目</h2>
-          <v-card class="recent-card" variant="flat">
-            <v-list density="default" bg-color="transparent" class="recent-list">
-              <v-list-item
-                v-for="project in recentProjects"
-                :key="project.physicalPath || project.path"
-                :aria-label="`打开项目 ${project.name}`"
-                :disabled="opening"
-                class="project-list-item"
-                @click="openRecentProject(project)"
-              >
-                <template #default>
-                  <div class="project-open-title">{{ project.name }}</div>
-                  <div class="project-meta">
-                    <span class="project-open-subtitle">{{ formatDate(project.lastOpened) }}</span>
-                  </div>
-                  <div class="project-path-mono" :title="project.path">{{ project.path }}</div>
-                </template>
-                <template #append>
-                  <button
-                    class="project-delete-btn"
-                    type="button"
-                    title="从最近列表移除"
-                    @click="removeRecent(project, $event)"
-                  >
-                    <v-icon size="18">mdi-close</v-icon>
-                  </button>
-                </template>
-              </v-list-item>
-            </v-list>
-          </v-card>
-        </section>
-
-        <div class="home-footer-actions">
-          <v-btn variant="text" prepend-icon="mdi-cog-outline" @click="router.push('/settings')">设置</v-btn>
-        </div>
+  <main class="home-page">
+    <header class="pix-brand">
+      <img src="../assets/pix-mark.svg" alt="" width="38" height="38" />
+      <span>PiX <small>Lite</small></span>
+    </header>
+    <div class="home-main">
+      <div class="welcome">
+        <img class="desk" src="../assets/writing-desk.svg" alt="" />
+        <h1>欢迎来到写作助手</h1>
+        <p>写文章、整理材料，或是润色手头的文稿。</p>
       </div>
+      <form @submit.prevent="onSubmit">
+        <label for="pix-token">访问口令</label>
+        <div class="token-field">
+          <i class="mdi mdi-lock-outline" aria-hidden="true"></i>
+          <input
+            id="pix-token" v-model="token" :type="reveal ? 'text' : 'password'"
+            placeholder="请粘贴或输入访问口令" name="token" autocomplete="off"
+            :disabled="connecting" :aria-invalid="!!visibleError" aria-describedby="login-message"
+            @input="localError = ''; store.error = null"
+          />
+          <button
+            type="button" class="reveal" :aria-label="reveal ? '隐藏口令' : '显示口令'"
+            :aria-pressed="reveal" @click="reveal = !reveal"
+          ><i :class="['mdi', reveal ? 'mdi-eye-off' : 'mdi-eye']" aria-hidden="true"></i></button>
+        </div>
+        <p v-if="visibleError" id="login-message" role="alert">{{ visibleError }}</p>
+        <button class="login-btn" type="submit" :disabled="connecting">
+          {{ connecting ? "正在连接…" : "登录" }}<i class="mdi mdi-arrow-right" aria-hidden="true"></i>
+        </button>
+        <p class="privacy">上传的材料和读取的文件内容可能会发送给所选模型。</p>
+      </form>
     </div>
-
-    <ProjectOpenDialog
-      v-model="showOpenDialog"
-      :default-cwd="defaultCwd"
-      :submitting="opening"
-      :error="openError"
-      @open="handleOpenLocation"
-    />
-  </div>
+  </main>
 </template>
 
 <style scoped>
@@ -214,122 +71,61 @@ async function removeRecent(project: ProjectInfo, ev: Event): Promise<void> {
   height: 100%;
   display: flex;
   flex-direction: column;
-  background:
-    linear-gradient(180deg, rgba(255, 255, 255, 0.7), rgba(247, 248, 252, 0.96)),
-    var(--pix-bg-app, #f7f8fc);
+  background: radial-gradient(ellipse at 50% 42%, #fffefa, transparent 66%), #f5f6ef;
+  overflow: auto;
+  padding: clamp(18px, 4vw, 44px);
 }
-.home-container-wrapper {
-  flex: 1;
+.home-main {
+  width: min(100%, 410px);
+  padding: 24px 0 max(36px, 8vh);
+  margin: auto;
+}
+.welcome { text-align: center; }
+.desk { display: block; width: min(75%, 268px); margin: auto; }
+h1 {
+  margin: 22px 0 10px;
+  font: 700 clamp(28px, 6vw, 36px)/1.35 var(--pix-font-book);
+  color: #193d33;
+  letter-spacing: .035em;
+}
+.welcome p { font-size: 16px; color: var(--pix-text-muted); }
+form { margin-top: 34px; }
+label { display: block; margin-bottom: 8px; font-size: 16px; font-weight: 600; }
+.token-field {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 5px 4px 15px;
+  color: var(--pix-text-muted);
+  background: white;
+  border: 1px solid #cdd8ce;
+  border-radius: 14px;
+}
+.token-field:focus-within { border-color: #578976; box-shadow: 0 0 0 4px #22625210; }
+input { flex: 1; min-width: 0; height: 44px; font-size: 17px; outline: none; }
+.reveal { width: 44px; height: 44px; color: inherit; border-radius: 9px; }
+.reveal:hover { background: #edf3ef; color: var(--pix-accent); }
+[role="alert"] { margin-top: 10px; font-size: 16px; color: var(--pix-error); }
+.login-btn {
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 32px 16px;
-}
-.home-container {
-  width: min(560px, 100%);
-}
-.home-header {
-  display: flex;
-  align-items: center;
-  gap: 16px;
-  margin-bottom: 24px;
-}
-.home-logo {
-  width: 48px;
-  height: 48px;
-  border-radius: 12px;
-  background: #6b5ce7;
-  color: #fff;
-  display: grid;
-  place-items: center;
-  font-weight: 700;
-  font-size: 20px;
-}
-.home-title {
-  margin: 0;
-  font-size: 28px;
-  font-weight: 700;
-}
-.home-subtitle {
-  margin: 2px 0 0;
-  color: #64748b;
-}
-.home-card {
-  background: #fff;
-  border: 1px solid #e8eaf0;
-  border-radius: 16px;
-  padding: 20px;
-  margin-bottom: 24px;
-}
-.pi-status-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 16px;
-  color: #475569;
-  font-size: 14px;
-}
-.pi-status-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: #cbd5e1;
-}
-.pi-status-dot.ready {
-  background: #22c55e;
-}
-.pi-status-dot.detecting {
-  background: #f59e0b;
-}
-.home-error {
-  color: #bf575d;
-  margin: 0 0 12px;
-}
-.home-opening {
-  color: #64748b;
-  margin: 0 0 12px;
-}
-.home-section {
-  margin-bottom: 16px;
-}
-.section-title {
-  font-size: 14px;
-  color: #64748b;
-  margin: 0 0 8px;
-}
-.recent-card {
-  border: 1px solid #e8eaf0;
-  border-radius: 12px;
-}
-.project-list-item {
-  cursor: pointer;
-}
-.project-open-title {
+  gap: 10px;
+  margin-top: 18px;
+  width: 100%;
+  min-height: 52px;
+  color: white;
+  font-size: 18px;
   font-weight: 600;
+  background: var(--pix-accent);
+  border-radius: 14px;
+  box-shadow: 0 3px 6px #234e3c14;
 }
-.project-meta {
-  display: flex;
-  gap: 8px;
-  color: #64748b;
-  font-size: 12px;
-}
-.project-path-mono {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 12px;
-  color: #94a3b8;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.project-delete-btn {
-  border: 0;
-  background: transparent;
-  color: #94a3b8;
-  cursor: pointer;
-}
-.home-footer-actions {
-  display: flex;
-  justify-content: center;
-  margin-top: 8px;
+.login-btn:hover:not(:disabled) { background: var(--pix-accent-hover); }
+.privacy { text-align: center; font-size: 14px; color: var(--pix-text-muted); margin: 22px auto 0; }
+@media (max-height: 630px) {
+  .desk { width: 160px; }
+  form { margin-top: 20px; }
+  .home-main { padding-block: 14px; }
 }
 </style>

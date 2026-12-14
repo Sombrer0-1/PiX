@@ -1,104 +1,203 @@
 /**
- * Settings Store
- *
- * Manages GUI settings and PiX configuration.
- * v2: piPath is no longer needed (direct AgentSession integration).
+ * 网页设置状态。读写都走 webClient.settings，不自建传输。
  */
 
 import { defineStore } from "pinia";
-import { ref, computed } from "vue";
-import type { GuiSettings } from "@/types/session";
-import type { PixApi } from "../../main/preload";
-import { DESKTOP_API_UNAVAILABLE, mapDesktopApiError, sanitizeUserDiagnostic } from "../utils/desktop-api";
+import { computed, ref } from "vue";
+import type { CustomProviderConfig } from "../../shared/custom-providers";
+import { ERROR_CODES, TERMINAL_PHASES, type ErrorCode, type FetchedProviderModel, type GuiSettings, type ModelInfo, type Preferences, type ProviderEdit, type SettingsCommand, type ThinkingLevel, type WebError } from "../../shared/web-api";
+import { webClient } from "../utils/web-bridge";
 
-function api(): PixApi {
-  if (!window.pixApi) {
-    console.error("[settings-store] pixApi is not available; preload may have failed");
-    return {
-      selectProject: async () => null,
-      selectSessionFile: async () => null,
-      selectChatFiles: async () => [],
-      getPathForFile: () => "",
-      startPi: async () => ({ success: false }),
-      stopPi: async () => ({ success: false }),
-      sendCommand: async () => ({ success: false }),
-      sendCommandAsync: async () => ({ success: false }),
-      getSettings: async () => ({ theme: "light", recentProjects: [] }),
-      setSettings: async () => ({ success: false }),
-      detectPi: async () => ({ found: true, path: "direct", note: "进程内直连" }),
-      getPiStderr: async () => "",
-      isPiRunning: async () => false,
-      onPiEvent: () => () => {},
-      onPiResponse: () => () => {},
-      onPiExit: () => () => {},
-      onPiError: () => () => {},
-      onPiReady: () => () => {},
-      onUserInputRequest: () => () => {},
-      listSessions: async () => [],
-      resolveProjectLocation: async () => ({ success: false, error: DESKTOP_API_UNAVAILABLE }),
-      windowMinimize: async () => {},
-      windowMaximize: async () => {},
-      windowClose: async () => {},
-      windowIsMaximized: async () => false,
-      onWindowMaximizeChange: () => () => {},
-      deleteSession: async () => ({ success: false }),
-      mcpGetServers: async () => [],
-      mcpGetConfig: async () => ({ configPaths: [], errors: [] }),
-      mcpListResources: async () => [],
-      mcpReadResource: async () => ({ server: "", contents: [] }),
-    } as unknown as PixApi;
+export class SettingsRequestError extends Error implements WebError {
+  readonly code: ErrorCode;
+  readonly retryable: boolean;
+
+  constructor(error: WebError) {
+    super(error.message);
+    this.name = "SettingsRequestError";
+    this.code = error.code;
+    this.retryable = error.retryable;
   }
-  return window.pixApi;
+}
+
+function isErrorCode(value: unknown): value is ErrorCode {
+  return typeof value === "string" && (ERROR_CODES as readonly string[]).includes(value);
+}
+
+export function toSettingsError(error: unknown): SettingsRequestError {
+  if (error instanceof SettingsRequestError) return error;
+  if (error instanceof Error) {
+    const code = (error as Error & { code?: unknown }).code;
+    const retryable = (error as Error & { retryable?: unknown }).retryable;
+    if (isErrorCode(code) && typeof retryable === "boolean") {
+      return new SettingsRequestError({ code, message: error.message, retryable });
+    }
+    return new SettingsRequestError({ code: "INTERNAL", message: error.message, retryable: false });
+  }
+  return new SettingsRequestError({ code: "INTERNAL", message: "设置请求失败", retryable: false });
+}
+
+export async function requireIdleSession(): Promise<string> {
+  const state = await webClient.state();
+  if (state.runs.some((run) => !TERMINAL_PHASES.some((phase) => phase === run.phase))) {
+    throw new SettingsRequestError({ code: "BUSY", message: "请等当前对话完成或停止后再保存。", retryable: true });
+  }
+  return state.session.sessionId;
 }
 
 export const useSettingsStore = defineStore("settings", () => {
-  const settings = ref<GuiSettings>({
-    theme: "light",
-    recentProjects: [],
-  });
+  const preferences = ref<Preferences | null>(null);
+  const models = ref<ModelInfo[]>([]);
   const isLoaded = ref(false);
   const loadError = ref<string | null>(null);
+  const connected = ref(true);
+
+  const settings = computed<GuiSettings>(() => ({
+    theme: "light",
+    recentProjects: [],
+    defaultProvider: preferences.value?.defaultProvider || undefined,
+    defaultModel: preferences.value?.defaultModel || undefined,
+    defaultThinkingLevel: preferences.value?.defaultThinkingLevel,
+    defaultAcp: preferences.value?.defaultAcp,
+    takeHerEyes: preferences.value?.takeHerEyes ?? { enabled: false },
+  }));
+
+  const defaultAcp = computed<boolean>(() => preferences.value?.defaultAcp === true);
+  const theme = computed(() => settings.value.theme);
+  const recentProjects = computed(() => settings.value.recentProjects);
+
+  async function refreshModels(): Promise<void> {
+    models.value = (await webClient.settings({ type: "get_available_models" })).models;
+  }
 
   async function load(): Promise<void> {
     loadError.value = null;
     try {
-      if (!window.pixApi) throw new Error("应用接口不可用，无法读取设置");
-      const s = await api().getSettings();
-      settings.value = s;
-      // Ensure piPath is not undefined for backward compat
-      if (!settings.value.piPath) {
-        settings.value.piPath = "direct";
-      }
+      const [nextPreferences, listed] = await Promise.all([
+        webClient.settings({ type: "get_preferences" }),
+        webClient.settings({ type: "get_available_models" }),
+      ]);
+      preferences.value = nextPreferences;
+      models.value = listed.models;
       isLoaded.value = true;
     } catch (error) {
-      loadError.value = mapDesktopApiError(error, "应用接口不可用，无法读取设置");
+      const wrapped = toSettingsError(error);
+      loadError.value = wrapped.message;
+      isLoaded.value = false;
+      throw wrapped;
     }
   }
 
-  async function save(partial: Partial<GuiSettings>): Promise<void> {
-    const result = await api().setSettings(partial);
-    if (!result.success) throw new Error("保存应用设置失败");
-    settings.value = { ...settings.value, ...partial };
+  async function save(changes: Partial<Preferences>): Promise<void> {
+    try {
+      const next = await webClient.settings({
+        type: "save_preferences",
+        sessionId: await requireIdleSession(),
+        changes,
+      });
+      preferences.value = next;
+      isLoaded.value = true;
+      loadError.value = null;
+    } catch (error) {
+      throw toSettingsError(error);
+    }
+  }
+
+  async function selectModel(provider: string, modelId: string): Promise<void> {
+    try {
+      const session = await webClient.settings({
+        type: "set_model",
+        sessionId: await requireIdleSession(),
+        provider,
+        modelId,
+      });
+      if (!session.modelReady) {
+        throw new SettingsRequestError({ code: "MODEL_REQUIRED", message: "当前模型不可用，请重新选择", retryable: false });
+      }
+      if (preferences.value && session.model) {
+        preferences.value = {
+          ...preferences.value,
+          defaultProvider: session.model.provider,
+          defaultModel: session.model.id,
+        };
+      }
+    } catch (error) {
+      throw toSettingsError(error);
+    }
+  }
+
+  async function selectThinking(level: ThinkingLevel): Promise<void> {
+    try {
+      const session = await webClient.settings({
+        type: "set_thinking_level",
+        sessionId: await requireIdleSession(),
+        level,
+      });
+      if (preferences.value) {
+        preferences.value = { ...preferences.value, defaultThinkingLevel: session.thinkingLevel };
+      }
+    } catch (error) {
+      throw toSettingsError(error);
+    }
+  }
+
+  async function getCustomProviders(): Promise<{ providers: Record<string, CustomProviderConfig>; schemaError?: string }> {
+    try {
+      return await webClient.settings({ type: "get_custom_providers" });
+    } catch (error) {
+      throw toSettingsError(error);
+    }
+  }
+
+  async function setCustomProviders(providers: Record<string, ProviderEdit>): Promise<{ sessionActive: boolean; schemaError?: string }> {
+    try {
+      await requireIdleSession();
+      return await webClient.settings({ type: "set_custom_providers", providers });
+    } catch (error) {
+      throw toSettingsError(error);
+    }
+  }
+
+  async function fetchProviderModels(
+    input: Omit<Extract<SettingsCommand, { type: "fetch_provider_models" }>, "type" | "id">,
+  ): Promise<{ models: FetchedProviderModel[] }> {
+    try {
+      return await webClient.settings({ type: "fetch_provider_models", ...input });
+    } catch (error) {
+      throw toSettingsError(error);
+    }
   }
 
   async function detectPi(): Promise<{ found: boolean; path: string; note?: string }> {
-    try {
-      return await api().detectPi();
-    } catch {
-      return { found: true, path: "direct", note: "使用 AgentSession 进程内直连" };
-    }
+    return { found: true, path: "direct", note: "使用 AgentSession 进程内直连" };
+  }
+
+  function clearSensitive(): void {
+    preferences.value = null;
+    models.value = [];
+    isLoaded.value = false;
+    loadError.value = null;
   }
 
   return {
+    preferences,
+    models,
     settings,
     isLoaded,
     loadError,
+    connected,
+    defaultAcp,
+    theme,
+    recentProjects,
     load,
+    refreshModels,
     save,
+    selectModel,
+    selectThinking,
+    getCustomProviders,
+    setCustomProviders,
+    fetchProviderModels,
     detectPi,
-    theme: computed(() => settings.value.theme),
-    recentProjects: computed(() => settings.value.recentProjects),
-    // ACP: only seeds brand-new empty sessions; absent / undefined = false.
-    defaultAcp: computed<boolean>(() => settings.value.defaultAcp === true),
+    clearSensitive,
   };
 });

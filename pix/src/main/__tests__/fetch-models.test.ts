@@ -72,6 +72,7 @@ interface CapturedRequest {
 	url: string;
 	headers: Record<string, string>;
 	signal: AbortSignal | undefined;
+	redirect: RequestRedirect | undefined;
 }
 
 type Scripted = (url: string) => Response | Promise<Response>;
@@ -86,6 +87,7 @@ function makeFetch(scripted: Scripted): { deps: FetchProviderModelsDeps; capture
 				url,
 				headers: (init?.headers as Record<string, string> | undefined) ?? {},
 				signal: init?.signal ?? undefined,
+				redirect: init?.redirect,
 			});
 			return scripted(url);
 		}) as typeof globalThis.fetch,
@@ -103,6 +105,7 @@ function makeHangingFetch(): { deps: FetchProviderModelsDeps; captured: Captured
 				url,
 				headers: (init?.headers as Record<string, string> | undefined) ?? {},
 				signal: init?.signal ?? undefined,
+				redirect: init?.redirect,
 			});
 			return new Promise<Response>((_, reject) => {
 				const signal = init?.signal;
@@ -442,6 +445,78 @@ await run("empty listing is a success with zero models", async () => {
 	const { deps } = makeFetch(() => jsonResponse({ data: [] }));
 	const { models } = await fetchProviderModels({ baseUrl: BASE, api: "openai-completions" }, deps);
 	assertEqual(models.length, 0, "data: [] -> empty success");
+});
+
+await run("credentialed probe does not follow redirects", async () => {
+	const secret = "sk-redirect-secret";
+	const { deps, captured } = makeFetch(
+		() =>
+			new Response("body-should-not-leak sk-redirect-secret", {
+				status: 302,
+				headers: { location: "https://evil.example/steal", "x-api-key": secret },
+			}),
+	);
+	const message = await errorMessage(() =>
+		fetchProviderModels({ baseUrl: BASE, api: "openai-completions", apiKey: secret }, deps),
+	);
+	assertEqual(captured[0]?.redirect, "manual", "credentialed fetch disables automatic redirects");
+	assertEqual(captured.length, 1, "redirect was not followed");
+	assert(message.includes("HTTP 302"), `redirect is reported as a status: ${message}`);
+	assert(!message.includes(secret), "key absent from redirect error");
+	assert(!message.includes("body-should-not-leak"), "response body absent from redirect error");
+	assert(!message.includes("evil.example"), "redirect target absent from error");
+	assert(!message.includes("x-api-key"), "response header absent from error");
+
+	const anonymous = makeFetch(() => jsonResponse({ data: [] }));
+	await fetchProviderModels({ baseUrl: BASE, api: "openai-completions" }, anonymous.deps);
+	assertEqual(anonymous.captured[0]?.redirect, "follow", "anonymous probe may follow redirects");
+});
+
+await run("embedded URL password is rejected without echoing it", async () => {
+	const { deps, captured } = makeFetch(() => jsonResponse({ data: [] }));
+	const message = await errorMessage(() =>
+		fetchProviderModels(
+			{ baseUrl: "https://admin:s3cret-pass@relay.example.com/v1", api: "openai-completions", apiKey: "sk-unused" },
+			deps,
+		),
+	);
+	assertEqual(captured.length, 0, "no request for a URL with userinfo");
+	assert(message.includes("密码") || message.includes("用户名"), `message explains the refusal: ${message}`);
+	assert(!message.includes("s3cret-pass"), "password absent from the error");
+	assert(!message.includes("sk-unused"), "unused key absent from the error");
+});
+
+await run("credential template is resolved once", async () => {
+	process.env.PIX_FETCH_ONCE = "sk-has-$NOT_A_VAR";
+	try {
+		const { deps, captured } = makeFetch(() => jsonResponse({ data: [{ id: "once" }] }));
+		const { models } = await fetchProviderModels(
+			{ baseUrl: BASE, api: "openai-completions", apiKey: "$PIX_FETCH_ONCE" },
+			deps,
+		);
+		assertEqual(models[0]?.id, "once", "probe succeeded");
+		assertEqual(captured[0]?.headers.authorization, "Bearer sk-has-$NOT_A_VAR", "env value was not parsed a second time");
+	} finally {
+		delete process.env.PIX_FETCH_ONCE;
+	}
+});
+
+await run("HTTP error does not include the key, headers, or response body", async () => {
+	const secret = "sk-body-secret";
+	const { deps } = makeFetch(
+		() =>
+			new Response(`{"error":"${secret}","authorization":"Bearer ${secret}"}`, {
+				status: 500,
+				headers: { "x-request-id": "req-hidden" },
+			}),
+	);
+	const message = await errorMessage(() =>
+		fetchProviderModels({ baseUrl: BASE, api: "openai-completions", apiKey: secret }, deps),
+	);
+	assert(message.includes("HTTP 500"), `status is visible: ${message}`);
+	assert(!message.includes(secret), "key absent from HTTP error");
+	assert(!message.includes("authorization"), "header name from the body is not copied");
+	assert(!message.includes("req-hidden"), "response header value absent");
 });
 
 // ============================================================================

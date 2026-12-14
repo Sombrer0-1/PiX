@@ -1,43 +1,34 @@
 <script setup lang="ts">
 /**
- * Settings Page
- *
- * Sidebar + content layout. Left nav selects the section,
- * right panel shows the form fields for that section.
+ * 网页设置。草稿只在保存成功后写回基线。
  */
 import { computed, ref, onMounted, onUnmounted, watch, nextTick } from "vue";
-import { useRoute, useRouter } from "vue-router";
-import { useSettingsStore } from "../stores/settings-store";
+import { onBeforeRouteLeave, useRoute, useRouter } from "vue-router";
+import { SettingsRequestError, useSettingsStore } from "../stores/settings-store";
 import { useAuthStore } from "../stores/auth-store";
-import { useWorkspaceRpc } from "../composables/useWorkspaceRpc";
+import { useWebStore } from "../stores/web-store";
 import type { ModelInfo, ThinkingLevel } from "@/types/rpc";
-import { thinkingLevelItems } from "../utils/thinking-labels";
-import { toPlain } from "../utils/plain";
+import type { Preferences } from "../../shared/web-api";
+import { thinkingLevelItems, thinkingLevelLabel } from "../utils/thinking-labels";
 import SettingsGroup from "../components/settings/SettingsGroup.vue";
 import SettingsRow from "../components/settings/SettingsRow.vue";
-import WindowTitlebar from "../components/layout/WindowTitlebar.vue";
-import McpSettings from "../components/settings/McpSettings.vue";
 import CustomProviders from "../components/settings/CustomProviders.vue";
 
 const router = useRouter();
 const route = useRoute();
 const settingsStore = useSettingsStore();
 const authStore = useAuthStore();
-const rpc = useWorkspaceRpc();
+const web = useWebStore();
 
-// ---- Navigation ----
-type SettingsSection =
-  | "general"
-  | "plan"
-  | "images"
-    | "environment"
-  | "resources"
-  | "model"
-  | "custom"
-  | "auth"
-  | "mcp"
-  | "advanced";
-const activeSection = ref<SettingsSection>("general");
+type SettingsSection = "general" | "images" | "model" | "custom" | "auth" | "advanced";
+const activeSection = ref<SettingsSection>("model");
+const providerFilter = ref("");
+const filteredProviders = computed(() => {
+  const query = providerFilter.value.trim().toLowerCase();
+  return Object.fromEntries(Object.entries(authStore.authStatus)
+    .filter(([name]) => name.toLowerCase().includes(query))
+    .sort(([, a], [, b]) => Number(!!b.source || b.configured) - Number(!!a.source || a.configured)));
+});
 const searchQuery = ref("");
 const navigationOpen = ref(false);
 const navigation = ref<HTMLElement | null>(null);
@@ -56,49 +47,24 @@ const sections: {
     label: "常规",
     icon: "mdi-cog-outline",
     group: "使用偏好",
-    description: "设置 Agent 的执行权限与日常对话行为。",
-    keywords: "执行模式 审批 只读 无监管 目标验证提醒 完成前验证 默认思考 引导 后续 自动压缩 主动压缩 ACP 安静启动",
-  },
-  {
-    key: "plan",
-    label: "规划",
-    icon: "mdi-clipboard-list-outline",
-    group: "使用偏好",
-    description: "配置规划模型。",
-    keywords: "规划模型 思考强度",
+    description: "设置新会话的默认思考强度。",
+    keywords: "默认思考 思考强度",
   },
   {
     key: "images",
     label: "图片理解",
     icon: "mdi-eye-outline",
     group: "使用偏好",
-    description: "管理图片输入与眼睛模型。",
-    keywords: "自动缩放 禁图 阻止图片 视觉 takeHerEyes 提供商",
-  },
-
-  {
-    key: "environment",
-    label: "执行环境",
-    icon: "mdi-console",
-    group: "工作区",
-    description: "配置 Shell、网络等执行环境。",
-    keywords: "Shell 路径 Bash 命令前缀 npm HTTP 空闲超时",
-  },
-  {
-    key: "resources",
-    label: "扩展与资源",
-    icon: "mdi-layers-outline",
-    group: "工作区",
-    description: "配置扩展、技能、提示模板与主题路径。",
-    keywords: "扩展路径 技能命令 skill prompt 提示模板 主题 重新加载",
+    description: "管理图片输入与辅助视觉模型。",
+    keywords: "自动缩放 禁图 阻止图片 视觉 提供商",
   },
   {
     key: "model",
     label: "模型与连接",
     icon: "mdi-chip",
     group: "模型与集成",
-    description: "管理可用模型与 API 连接方式。",
-    keywords: "enabledModels glob 规则 传输 transport SSE WebSocket 自动重试",
+    description: "管理默认模型、可用范围与连接方式。",
+    keywords: "模型 传输 transport SSE WebSocket 自动重试",
   },
   {
     key: "custom",
@@ -106,39 +72,30 @@ const sections: {
     icon: "mdi-connection",
     group: "模型与集成",
     description: "",
-    keywords:
-      "Provider 模型目录 baseUrl API Key Headers Bearer compat 协议 兼容 JSON thinkingLevelMap 从 API 获取 导入",
+    keywords: "Provider 模型目录 baseUrl API Key 从 API 获取 导入",
   },
   {
     key: "auth",
-    label: "认证",
+    label: "API 密钥",
     icon: "mdi-key-outline",
     group: "模型与集成",
-    description: "配置内置提供商的 API 密钥。",
-    keywords: "API Key auth.json 来源 密钥 保存 替换 删除",
-  },
-  {
-    key: "mcp",
-    label: "MCP 服务器",
-    icon: "mdi-power-plug-outline",
-    group: "模型与集成",
-    description: "",
-    keywords: "连接 工具 配置文件 刷新 stderr 错误 required",
+    description: "配置内置提供商的 API 密钥。密钥不会回显，也不会写入浏览器存储。",
+    keywords: "API Key 密钥 保存 替换 删除",
   },
   {
     key: "advanced",
     label: "高级",
     icon: "mdi-tune",
     group: "应用",
-    description: "管理应用更新与诊断信息。",
-    keywords: "自动补全 数量 匿名使用数据 分析 遥测 更新 下载 安装 诊断 路径 数据目录 会话存储 设置文件",
+    description: "执行模式、压缩与新会话的主动压缩。",
+    keywords: "执行模式 审批 只读 自动压缩 主动压缩 ACP",
   },
 ];
 const sectionKeys = new Set<SettingsSection>(sections.map((section) => section.key));
 const currentSection = computed(() => sections.find((section) => section.key === activeSection.value)!);
 const filteredGroups = computed(() => {
   const query = searchQuery.value.trim().toLowerCase();
-  return ["使用偏好", "工作区", "模型与集成", "应用"]
+  return ["模型与集成", "使用偏好", "应用"]
     .map((label) => ({
       label,
       sections: sections.filter(
@@ -171,21 +128,9 @@ function handleNavigationKey(event: KeyboardEvent): void {
     event.preventDefault();
     closeNavigation();
   }
-  if (event.key === "Tab") {
-    const controls = Array.from(navigation.value?.querySelectorAll<HTMLElement>("button, input, a") ?? []);
-    const first = controls[0];
-    const last = controls[controls.length - 1];
-    if (event.shiftKey && document.activeElement === first) {
-      event.preventDefault();
-      last?.focus();
-    } else if (!event.shiftKey && document.activeElement === last) {
-      event.preventDefault();
-      first?.focus();
-    }
-  }
 }
 function handleResize(): void {
-  if (window.innerWidth > 560) closeNavigation();
+  if (window.innerWidth > 760) closeNavigation();
 }
 onMounted(() => {
   window.addEventListener("keydown", handleNavigationKey);
@@ -196,226 +141,50 @@ onUnmounted(() => {
   window.removeEventListener("resize", handleResize);
 });
 
-// ---- Form state ----
 const defaultProvider = ref("");
 const defaultModel = ref("");
 const defaultThinkingLevel = ref<ThinkingLevel>("xhigh");
-const steeringMode = ref<"all" | "one-at-a-time">("one-at-a-time");
-const followUpMode = ref<"all" | "one-at-a-time">("one-at-a-time");
-const executionMode = ref<"read-only" | "approval" | "unattended">("approval");
-const verificationGate = ref(true);
+const executionMode = ref<Preferences["executionMode"]>("approval");
 const autoCompact = ref(true);
 const defaultAcp = ref(false);
-const quietStartup = ref(false);
-
 const enabledModels = ref("");
-const transport = ref("auto");
+const transport = ref<Preferences["transport"]>("auto");
 const retryEnabled = ref(true);
-
 const imageAutoResize = ref(true);
 const blockImages = ref(false);
 const takeHerEyesEnabled = ref(false);
 const takeHerEyesModel = ref("");
-
-// Plan-mode settings (1.4.0). Empty planModelKey/planThinkingLevel mean
-// "inherit the current session model" and persist as undefined.
-const planModelKey = ref("");
-const planThinkingLevel = ref<ThinkingLevel | "">("");
-const enableProductAnalytics = ref(false);
-
-const shellPath = ref("");
-const shellCommandPrefix = ref("");
-const npmCommand = ref("");
-const httpIdleTimeoutMs = ref(0);
-
-
-const extensionPaths = ref("");
-const skillPaths = ref("");
-const promptTemplatePaths = ref("");
-const themePaths = ref("");
-const enableSkillCommands = ref(true);
-
-const autocompleteMaxVisible = ref(5);
 
 const saving = ref(false);
 const saved = ref(false);
 const loading = ref(true);
 const loadError = ref("");
 const saveError = ref("");
-const piReady = ref(false);
-const guiReady = ref(false);
 const authError = ref("");
 const authBusy = ref<string | null>(null);
+const modelError = ref("");
 const pendingAuthDelete = ref<string | null>(null);
 const showAuthDeleteDialog = computed({
   get: () => pendingAuthDelete.value !== null,
-  set: (open: boolean) => { if (!open) pendingAuthDelete.value = null; },
+  set: (open: boolean) => {
+    if (!open) pendingAuthDelete.value = null;
+  },
 });
 const showDiscardDialog = ref(false);
 const providersDirty = ref(false);
+const providersSaving = ref(false);
+const writingSettings = computed(() => saving.value || providersSaving.value || !!authBusy.value);
 const baseline = ref("");
-const piBaseline = ref("");
-const piSnapshot = computed(() =>
-  JSON.stringify([
-    steeringMode.value,
-    followUpMode.value,
-    executionMode.value,
-    verificationGate.value,
-    autoCompact.value,
-    quietStartup.value,
-    enabledModels.value,
-    transport.value,
-    retryEnabled.value,
-    imageAutoResize.value,
-    blockImages.value,
-    shellPath.value,
-    shellCommandPrefix.value,
-    npmCommand.value,
-    httpIdleTimeoutMs.value,
-    extensionPaths.value,
-    skillPaths.value,
-    promptTemplatePaths.value,
-    themePaths.value,
-    enableSkillCommands.value,
-    autocompleteMaxVisible.value,
-  ]),
-);
-const formSnapshot = computed(() =>
-  JSON.stringify([
-    defaultThinkingLevel.value,
-    steeringMode.value,
-    followUpMode.value,
-    executionMode.value,
-    verificationGate.value,
-    autoCompact.value,
-    defaultAcp.value,
-    quietStartup.value,
-    enabledModels.value,
-    transport.value,
-    retryEnabled.value,
-    imageAutoResize.value,
-    blockImages.value,
-    takeHerEyesEnabled.value,
-    takeHerEyesModel.value,
-    planModelKey.value,
-    planThinkingLevel.value,
-    enableProductAnalytics.value,
-    shellPath.value,
-    shellCommandPrefix.value,
-    npmCommand.value,
-    httpIdleTimeoutMs.value,
-    extensionPaths.value,
-    skillPaths.value,
-    promptTemplatePaths.value,
-    themePaths.value,
-    enableSkillCommands.value,
-    autocompleteMaxVisible.value,
-  ]),
-);
-const dirty = computed(() => baseline.value !== "" && formSnapshot.value !== baseline.value);
-const reloadingResources = ref(false);
-const resourceFeedback = ref("");
-const resourceError = ref(false);
-async function reloadResources(): Promise<void> {
-  reloadingResources.value = true;
-  resourceFeedback.value = "";
-  resourceError.value = false;
-  try {
-    await rpc.reloadResources();
-    resourceFeedback.value = "资源已重新加载";
-  } catch (error) {
-    resourceError.value = true;
-    resourceFeedback.value = error instanceof Error ? error.message : String(error);
-  } finally {
-    reloadingResources.value = false;
-  }
-}
-watch(formSnapshot, () => {
-  saved.value = false;
-});
-
-// ---- Update state ----
-const checkingUpdate = ref(false);
-const downloading = ref(false);
-const updateInfo = ref<{
-  hasUpdate: boolean;
-  currentVersion: string;
-  latestVersion?: string;
-  releaseNotes?: string;
-} | null>(null);
-const updateError = ref<string | null>(null);
-
-// ---- Auth editing state ----
 const editingProvider = ref<string | null>(null);
 const editingKeys = ref<Record<string, string>>({});
-// Provider names defined in ~/.pi/agent/models.json. Their API keys are managed
-// in the "自定义模型" section, so the auth section disables set/delete to avoid
-// auth.json silently overriding the models.json apiKey (double-source guard).
 const customProviderNames = ref<Set<string>>(new Set());
+let leaveConfirmed = false;
 
-function toggleEditProvider(provider: string): void {
-  if (customProviderNames.value.has(provider)) return;
-  if (editingProvider.value === provider) {
-    editingProvider.value = null;
-  } else {
-    editingProvider.value = provider;
-    if (!(provider in editingKeys.value)) {
-      editingKeys.value[provider] = "";
-    }
-  }
-}
-
-async function saveKey(provider: string): Promise<void> {
-  const key = editingKeys.value[provider]?.trim();
-  if (!key || authBusy.value) return;
-  authBusy.value = provider;
-  authError.value = "";
-  try {
-    await rpc.setApiKey(provider, key);
-    editingKeys.value[provider] = "";
-    editingProvider.value = null;
-    await authStore.refreshStatus();
-  } catch (err) {
-    authError.value = err instanceof Error ? err.message : String(err);
-  } finally {
-    authBusy.value = null;
-  }
-}
-
-async function deleteKey(provider: string): Promise<void> {
-  if (authBusy.value || customProviderNames.value.has(provider)) return;
-  authBusy.value = provider;
-  authError.value = "";
-  try {
-    await rpc.removeAuth(provider);
-    editingKeys.value[provider] = "";
-    editingProvider.value = null;
-    await authStore.refreshStatus();
-  } catch (err) {
-    authError.value = err instanceof Error ? err.message : String(err);
-  } finally {
-    authBusy.value = null;
-  }
-}
-
-async function confirmDeleteKey(): Promise<void> {
-  const provider = pendingAuthDelete.value;
-  pendingAuthDelete.value = null;
-  if (provider !== null) await deleteKey(provider);
-}
-
-// ---- Option lists ----
-
-const steeringModeItems = [
-  { title: "全部排队", value: "all" },
-  { title: "逐条处理", value: "one-at-a-time" },
-] as const;
 const executionModeItems = [
-  { title: "只读模式", value: "read-only", icon: "mdi-eye-outline", subtitle: "只允许读取和搜索，禁止修改文件。" },
-  { title: "审批模式", value: "approval", icon: "mdi-shield-check-outline", subtitle: "高风险操作需要确认。" },
-  { title: "无监管模式", value: "unattended", icon: "mdi-lightning-bolt-outline", subtitle: "工具调用不弹出审批。" },
-] as const;
-
+  { title: "只读模式", value: "read-only" },
+  { title: "审批模式", value: "approval" },
+  { title: "自动执行", value: "unattended" },
+];
 const executionModeDescription = computed(() => {
   switch (executionMode.value) {
     case "read-only":
@@ -423,364 +192,326 @@ const executionModeDescription = computed(() => {
     case "unattended":
       return "工具调用不会弹出审批，请确认风险可接受。";
     default:
-      return "高风险操作执行前，向你请求批准。";
+      return "在工作目录外写文件或执行命中风险规则的命令前，先请求批准。";
   }
 });
 const transportOptions = [
   { title: "自动", value: "auto" },
   { title: "SSE", value: "sse" },
   { title: "WebSocket", value: "websocket" },
-] as const;
-
+];
+const modelItems = computed(() => [
+  { title: "不指定", value: "" },
+  ...settingsStore.models.map((model) => ({
+    title: `${model.provider}/${model.id}`,
+    value: modelKey(model),
+  })),
+]);
 const visionModelItems = computed(() =>
-  rpc.availableModels.value
-    .filter((model: ModelInfo) => model.input?.includes("image") && authStore.authStatus[model.provider]?.configured)
+  settingsStore.models
+    .filter((model: ModelInfo) => model.input?.includes("image"))
     .map((model: ModelInfo) => ({
       title: `${model.provider}/${model.id}`,
       value: modelKey(model),
-      props: {
-        subtitle: model.contextWindow ? `${formatContextWindow(model.contextWindow)} 上下文` : undefined,
-      },
     })),
 );
-
-// Plan-mode model choices; the first entry (empty value) means "inherit the
-// current session model" and is never persisted as a planModel.
-const planModelItems = computed(() => {
-  const inherit = [{ title: "继承当前会话模型", value: "" }];
-  const models = rpc.availableModels.value
-    .filter((model: ModelInfo) => authStore.authStatus[model.provider]?.configured)
-    .map((model: ModelInfo) => ({
-      title: `${model.provider}/${model.id}`,
-      value: modelKey(model),
-      props: {
-        subtitle: model.contextWindow ? `${formatContextWindow(model.contextWindow)} 上下文` : undefined,
-      },
-    }));
-  return [...inherit, ...models];
+const selectedModelKey = computed({
+  get: () => (defaultProvider.value && defaultModel.value ? `${defaultProvider.value}/${defaultModel.value}` : ""),
+  set: (key: string) => {
+    const parsed = parseModelKey(key);
+    defaultProvider.value = parsed?.provider ?? "";
+    defaultModel.value = parsed?.modelId ?? "";
+  },
 });
-
-const planThinkingLevelItems: Array<{ title: string; value: ThinkingLevel | "" }> = [
-  { title: "继承会话默认", value: "" },
-  ...thinkingLevelItems,
-];
+const supportedThinking = computed(() => {
+  const active = web.state?.session.model;
+  const key = selectedModelKey.value || (active ? modelKey(active) : "");
+  const levels = settingsStore.models.find((item) => modelKey(item) === key)?.thinkingLevels;
+  return levels?.length ? thinkingLevelItems.filter((item) => levels.includes(item.value)) : thinkingLevelItems;
+});
+const formSnapshot = computed(() => JSON.stringify(changesFromForm()));
+const dirty = computed(() => baseline.value !== "" && formSnapshot.value !== baseline.value);
+const loaded = computed(() => settingsStore.isLoaded);
 
 function modelKey(model: { provider: string; id: string }): string {
   return `${model.provider}/${model.id}`;
 }
-
 function parseModelKey(key: string): { provider: string; modelId: string } | undefined {
   const slash = key.indexOf("/");
   if (slash <= 0 || slash >= key.length - 1) return undefined;
-  return {
-    provider: key.slice(0, slash),
-    modelId: key.slice(slash + 1),
-  };
+  return { provider: key.slice(0, slash), modelId: key.slice(slash + 1) };
 }
-
-function formatContextWindow(contextWindow: number): string {
-  if (contextWindow >= 1_000_000) return `${(contextWindow / 1_000_000).toFixed(1)}M`;
-  if (contextWindow >= 1000) return `${Math.round(contextWindow / 1000)}K`;
-  return String(contextWindow);
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
-
+function isUnauthenticated(error: unknown): boolean {
+  return error instanceof Error && "code" in error && (error as { code?: string }).code === "UNAUTHENTICATED";
+}
+function clearKeyDrafts(): void {
+  editingKeys.value = {};
+  editingProvider.value = null;
+  pendingAuthDelete.value = null;
+}
 function syncSectionFromRoute(): void {
   const section = route.query.section;
   if (typeof section === "string" && sectionKeys.has(section as SettingsSection)) {
     activeSection.value = section as SettingsSection;
   }
 }
-
-// ---- Load ----
+function applyPreferences(prefs: Preferences): void {
+  defaultProvider.value = prefs.defaultProvider ?? "";
+  defaultModel.value = prefs.defaultModel ?? "";
+  defaultThinkingLevel.value = prefs.defaultThinkingLevel;
+  executionMode.value = prefs.executionMode;
+  autoCompact.value = prefs.compactEnabled;
+  defaultAcp.value = prefs.defaultAcp === true;
+  enabledModels.value = prefs.enabledModels?.join(", ") ?? "";
+  transport.value = prefs.transport;
+  retryEnabled.value = prefs.retryEnabled;
+  imageAutoResize.value = prefs.autoResizeImages;
+  blockImages.value = prefs.blockImages;
+  takeHerEyesEnabled.value = prefs.takeHerEyes.enabled;
+  takeHerEyesModel.value =
+    prefs.takeHerEyes.provider && prefs.takeHerEyes.modelId
+      ? `${prefs.takeHerEyes.provider}/${prefs.takeHerEyes.modelId}`
+      : "";
+  baseline.value = formSnapshot.value;
+}
 async function loadSettings(): Promise<void> {
-  if (settingsStore.isLoaded && baseline.value) {
-    loadError.value = "";
-    const wasDirty = dirty.value;
-    await loadPiSettings();
-    if (!wasDirty) baseline.value = formSnapshot.value;
-    return;
-  }
+  const wasDirty = dirty.value;
   loading.value = true;
   loadError.value = "";
   syncSectionFromRoute();
-  await settingsStore.load();
-  if (!settingsStore.isLoaded || settingsStore.loadError) {
-    loadError.value = settingsStore.loadError || "读取应用设置失败，请重试。";
-    loading.value = false;
-    return;
-  }
-  guiReady.value = true;
-  defaultProvider.value = settingsStore.settings.defaultProvider || "";
-  defaultModel.value = settingsStore.settings.defaultModel || "";
-  defaultThinkingLevel.value = settingsStore.settings.defaultThinkingLevel || "xhigh";
-  takeHerEyesEnabled.value = settingsStore.settings.takeHerEyes?.enabled ?? false;
-  takeHerEyesModel.value =
-    settingsStore.settings.takeHerEyes?.provider && settingsStore.settings.takeHerEyes?.modelId
-      ? `${settingsStore.settings.takeHerEyes.provider}/${settingsStore.settings.takeHerEyes.modelId}`
-      : "";
-  planModelKey.value =
-    settingsStore.settings.planModel?.provider && settingsStore.settings.planModel?.modelId
-      ? `${settingsStore.settings.planModel.provider}/${settingsStore.settings.planModel.modelId}`
-      : "";
-  planThinkingLevel.value = settingsStore.settings.planThinkingLevel ?? "";
-  enableProductAnalytics.value = settingsStore.settings.enableProductAnalytics ?? false;
-  defaultAcp.value = settingsStore.settings.defaultAcp === true;
-
-  await loadPiSettings();
-  baseline.value = formSnapshot.value;
-  loading.value = false;
-}
-async function loadPiSettings(): Promise<void> {
   try {
-    const s = await rpc.getPiSettings();
-    if (!s) throw new Error("读取 Agent 配置失败，请重试。");
-    applyPiSettings(s);
-    piReady.value = true;
-    piBaseline.value = piSnapshot.value;
-  } catch (error) {
-    loadError.value = error instanceof Error ? error.message : String(error);
-  }
-  await Promise.allSettled([rpc.refreshModels(), authStore.refreshStatus()]);
-  try {
-    const result = await rpc.getCustomProviders();
-    if (result) customProviderNames.value = new Set(Object.keys(result.providers));
-  } catch (error) {
-    authError.value = error instanceof Error ? error.message : String(error);
-  }
-}
-onMounted(async () => {
-  if (!rpc.isConnected.value) {
+    await settingsStore.load();
+    if (settingsStore.preferences && !wasDirty) applyPreferences(settingsStore.preferences);
     try {
-      await rpc.attachToRunningSession();
-    } catch (err) {
-      console.warn("[Settings] attach failed:", err);
+      await authStore.refreshStatus(false);
+    } catch (error) {
+      if (isUnauthenticated(error)) clearKeyDrafts();
+      authError.value = errorText(error);
     }
+    try {
+      const custom = await settingsStore.getCustomProviders();
+      customProviderNames.value = new Set(Object.keys(custom.providers));
+    } catch (error) {
+      if (isUnauthenticated(error)) clearKeyDrafts();
+      authError.value = errorText(error);
+    }
+  } catch (error) {
+    if (isUnauthenticated(error)) {
+      clearKeyDrafts();
+      authStore.clearSensitive();
+    }
+    loadError.value = errorText(error);
+  } finally {
+    loading.value = false;
   }
-  await loadSettings();
-});
-watch(
-  () => rpc.isConnected.value,
-  async (connected) => {
-    if (!connected || loading.value || dirty.value) return;
-    await loadPiSettings();
-    baseline.value = formSnapshot.value;
-  },
-);
-
-watch(() => route.query.section, syncSectionFromRoute);
-
-// Re-sync custom provider names when entering the auth section so the
-// double-source guard reflects any providers added/removed in "自定义模型"
-// since mount (CustomProviders.vue refreshes auth status on save but not this set).
-watch(activeSection, async (section) => {
-  await nextTick();
-  if (settingsScroll.value) settingsScroll.value.scrollTop = 0;
-  if (section !== "auth") return;
-  try {
-    const result = await rpc.getCustomProviders();
-    if (result) customProviderNames.value = new Set(Object.keys(result.providers));
-  } catch {
-    /* unavailable */
-  }
-});
-
-function applyPiSettings(s: Record<string, unknown>): void {
-  steeringMode.value = (s.steeringMode as "all" | "one-at-a-time") ?? "one-at-a-time";
-  followUpMode.value = (s.followUpMode as "all" | "one-at-a-time") ?? "one-at-a-time";
-  const execution = (s.execution && typeof s.execution === "object" ? s.execution : {}) as Record<string, unknown>;
-  executionMode.value = execution.mode === "read-only" || execution.mode === "unattended" ? execution.mode : "approval";
-  verificationGate.value = (execution.verificationGate ?? true) as boolean;
-  const compaction = s.compaction as { enabled?: boolean } | undefined;
-  const images = s.images as { autoResize?: boolean; blockImages?: boolean } | undefined;
-  const retry = s.retry as { enabled?: boolean } | undefined;
-  autoCompact.value = (s.compactionEnabled ?? compaction?.enabled ?? true) as boolean;
-  quietStartup.value = (s.quietStartup ?? false) as boolean;
-  if (s.enabledModels && Array.isArray(s.enabledModels)) enabledModels.value = s.enabledModels.join(", ");
-  transport.value = (s.transport ?? "auto") as string;
-  retryEnabled.value = (retry?.enabled ?? true) as boolean;
-  imageAutoResize.value = (images?.autoResize ?? true) as boolean;
-  blockImages.value = (images?.blockImages ?? false) as boolean;
-  shellPath.value = (s.shellPath ?? "") as string;
-  shellCommandPrefix.value = (s.shellCommandPrefix ?? "") as string;
-  if (s.npmCommand && Array.isArray(s.npmCommand)) npmCommand.value = s.npmCommand.join(" ");
-  httpIdleTimeoutMs.value = (s.httpIdleTimeoutMs ?? 0) as number;
-  if (s.extensionPaths && Array.isArray(s.extensionPaths)) extensionPaths.value = s.extensionPaths.join(", ");
-  if (s.skillPaths && Array.isArray(s.skillPaths)) skillPaths.value = s.skillPaths.join(", ");
-  if (s.promptTemplatePaths && Array.isArray(s.promptTemplatePaths))
-    promptTemplatePaths.value = s.promptTemplatePaths.join(", ");
-  if (s.themePaths && Array.isArray(s.themePaths)) themePaths.value = s.themePaths.join(", ");
-  enableSkillCommands.value = (s.enableSkillCommands ?? true) as boolean;
-  autocompleteMaxVisible.value = (s.autocompleteMaxVisible ?? 5) as number;
 }
-
-function commaList(value: string): string[] {
-  return value
+function changesFromForm(): Preferences {
+  const eye = parseModelKey(takeHerEyesModel.value);
+  const patterns = enabledModels.value
     .split(",")
     .map((item) => item.trim())
     .filter(Boolean);
+  return {
+    defaultProvider: defaultProvider.value || null,
+    defaultModel: defaultModel.value || null,
+    defaultThinkingLevel: defaultThinkingLevel.value,
+    defaultAcp: defaultAcp.value === true,
+    takeHerEyes: {
+      enabled: takeHerEyesEnabled.value,
+      ...(eye ? { provider: eye.provider, modelId: eye.modelId } : {}),
+    },
+    executionMode: executionMode.value,
+    compactEnabled: autoCompact.value,
+    retryEnabled: retryEnabled.value,
+    autoResizeImages: imageAutoResize.value,
+    blockImages: blockImages.value,
+    enabledModels: patterns.length > 0 ? patterns : null,
+    transport: transport.value,
+  };
 }
-
-function optionalCommaList(value: string): string[] | undefined {
-  const items = commaList(value);
-  return items.length > 0 ? items : undefined;
+function changedPreferences(): Partial<Preferences> {
+  const original: Preferences = JSON.parse(baseline.value);
+  return Object.fromEntries(Object.entries(changesFromForm()).filter(([key, value]) =>
+    JSON.stringify(original[key as keyof Preferences]) !== JSON.stringify(value),
+  ));
 }
-
-function optionalSpaceList(value: string): string[] | undefined {
-  const items = value
-    .split(/\s+/)
-    .map((item) => item.trim())
-    .filter(Boolean);
-  return items.length > 0 ? items : undefined;
-}
-
 async function saveSettings(): Promise<void> {
-  if (saving.value || loading.value) return;
+  if (writingSettings.value || loading.value || !dirty.value) return;
   saveError.value = "";
-  if (!piReady.value && piSnapshot.value !== piBaseline.value) {
-    saveError.value = "Agent 配置尚未读取，请稍后重试。";
-    return;
-  }
-  if (
-    !Number.isInteger(autocompleteMaxVisible.value) ||
-    autocompleteMaxVisible.value < 3 ||
-    autocompleteMaxVisible.value > 20
-  ) {
-    saveError.value = "自动补全显示数须为 3–20 的整数。";
-    selectSection("advanced");
-    return;
-  }
-  saving.value = true;
   saved.value = false;
-  const submittedForm = formSnapshot.value;
-  const submittedPi = piSnapshot.value;
-  const setters: [string, unknown][] = [
-    ["steeringMode", steeringMode.value],
-    ["followUpMode", followUpMode.value],
-    ["executionMode", executionMode.value],
-    ["verificationGate", verificationGate.value],
-    ["compactEnabled", autoCompact.value],
-    ["quietStartup", quietStartup.value],
-    ["enabledModels", optionalCommaList(enabledModels.value)],
-    ["transport", transport.value],
-    ["retryEnabled", retryEnabled.value],
-    ["autoResizeImages", imageAutoResize.value],
-    ["blockImages", blockImages.value],
-    ["shellPath", shellPath.value || undefined],
-    ["shellCommandPrefix", shellCommandPrefix.value || undefined],
-    ["npmCommand", optionalSpaceList(npmCommand.value)],
-    ["httpIdleTimeoutMs", httpIdleTimeoutMs.value || 0],
-    ["extensionPaths", commaList(extensionPaths.value)],
-    ["skillPaths", commaList(skillPaths.value)],
-    ["promptTemplatePaths", commaList(promptTemplatePaths.value)],
-    ["themePaths", commaList(themePaths.value)],
-    ["enableSkillCommands", enableSkillCommands.value],
-    ["autocompleteMaxVisible", autocompleteMaxVisible.value],
-  ];
+  saving.value = true;
+  const submitted = formSnapshot.value;
+  const changes = changedPreferences();
   try {
-    const selectedEyeModel = parseModelKey(takeHerEyesModel.value);
-    const selectedPlanModel = parseModelKey(planModelKey.value);
-    await settingsStore.save({
-      defaultModel: defaultModel.value || undefined,
-      defaultProvider: defaultProvider.value || undefined,
-      defaultThinkingLevel: defaultThinkingLevel.value,
-      takeHerEyes: {
-        enabled: takeHerEyesEnabled.value,
-        provider: selectedEyeModel?.provider,
-        modelId: selectedEyeModel?.modelId,
-      },
-      // 1.4.0 plan-mode settings; empty selection persists as undefined
-      // ("inherit the session model").
-      planModel: selectedPlanModel,
-      planThinkingLevel: planThinkingLevel.value || undefined,
-      enableProductAnalytics: enableProductAnalytics.value,
-      // 1.4.1: auto-background threshold; 0 = off.
-      defaultAcp: defaultAcp.value === true ? true : undefined,
-    });
-    if (piReady.value) {
-      await rpc.setPiSettings(setters.map(([key, value]) => ({ key, value })));
-      piBaseline.value = submittedPi;
-      if (rpc.isConnected.value) {
-        await Promise.all([rpc.refreshState(), rpc.refreshModels(), rpc.refreshCommands()]);
-      } else {
-        await rpc.refreshModels();
-      }
+    await settingsStore.save(changes);
+    if (!web.state?.session.modelReady && (changes.defaultModel || changes.defaultProvider) && defaultProvider.value && defaultModel.value) {
+      await settingsStore.selectModel(defaultProvider.value, defaultModel.value);
     }
-    baseline.value = submittedForm;
+    if ("enabledModels" in changes) await settingsStore.refreshModels();
+    if (web.connection === "offline") await web.sync();
+    if (settingsStore.preferences) applyPreferences(settingsStore.preferences);
+    else baseline.value = submitted;
     saved.value = !dirty.value;
   } catch (error) {
-    saveError.value = error instanceof Error ? error.message : String(error);
+    if (isUnauthenticated(error)) {
+      clearKeyDrafts();
+      authStore.clearSensitive();
+    } else if (error instanceof SettingsRequestError && error.code === "STORAGE") {
+      // SDK 偏好和界面偏好分文件写入。保留本次编辑，重试只提交仍有差异的字段。
+      await loadSettings();
+      if (settingsStore.isLoaded && settingsStore.preferences) {
+        const current = settingsStore.preferences;
+        applyPreferences(current);
+        const persisted = baseline.value;
+        applyPreferences({ ...current, ...changes });
+        baseline.value = persisted;
+      }
+    }
+    saveError.value = errorText(error);
   } finally {
     saving.value = false;
   }
 }
-
+async function useModelForSession(): Promise<void> {
+  if (!defaultProvider.value || !defaultModel.value || saving.value) return;
+  modelError.value = "";
+  saving.value = true;
+  try {
+    await settingsStore.selectModel(defaultProvider.value, defaultModel.value);
+    baseline.value = JSON.stringify({ ...JSON.parse(baseline.value), defaultModel: defaultModel.value, defaultProvider: defaultProvider.value });
+    if (web.connection === "offline") await web.sync();
+    saved.value = true;
+  } catch (error) {
+    if (isUnauthenticated(error)) {
+      clearKeyDrafts();
+      authStore.clearSensitive();
+    }
+    modelError.value = errorText(error);
+  } finally {
+    saving.value = false;
+  }
+}
+async function useThinkingForSession(): Promise<void> {
+  modelError.value = "";
+  saving.value = true;
+  try {
+    await settingsStore.selectThinking(defaultThinkingLevel.value);
+    defaultThinkingLevel.value = settingsStore.preferences?.defaultThinkingLevel ?? defaultThinkingLevel.value;
+    baseline.value = JSON.stringify({ ...JSON.parse(baseline.value), defaultThinkingLevel: defaultThinkingLevel.value });
+    saved.value = true;
+    if (web.connection === "offline") await web.sync();
+  } catch (error) {
+    if (isUnauthenticated(error)) {
+      clearKeyDrafts();
+      authStore.clearSensitive();
+    }
+    modelError.value = errorText(error);
+  } finally {
+    saving.value = false;
+  }
+}
+function toggleEditProvider(provider: string): void {
+  if (customProviderNames.value.has(provider)) return;
+  if (editingProvider.value === provider) {
+    editingProvider.value = null;
+    return;
+  }
+  editingProvider.value = provider;
+  if (!(provider in editingKeys.value)) editingKeys.value[provider] = "";
+}
+async function saveKey(provider: string): Promise<void> {
+  const key = editingKeys.value[provider]?.trim();
+  if (!key || writingSettings.value) return;
+  authBusy.value = provider;
+  authError.value = "";
+  try {
+    await authStore.setApiKey(provider, key);
+    editingKeys.value[provider] = "";
+    editingProvider.value = null;
+    if (web.connection === "offline") await web.sync();
+    if (!web.state?.session.modelReady) selectSection("model");
+  } catch (error) {
+    if (isUnauthenticated(error)) clearKeyDrafts();
+    authError.value = errorText(error);
+  } finally {
+    authBusy.value = null;
+  }
+}
+async function deleteKey(provider: string): Promise<void> {
+  if (authBusy.value || customProviderNames.value.has(provider)) return;
+  authBusy.value = provider;
+  authError.value = "";
+  try {
+    await authStore.removeAuth(provider);
+    editingKeys.value[provider] = "";
+    editingProvider.value = null;
+    if (web.connection === "offline") await web.sync();
+  } catch (error) {
+    if (isUnauthenticated(error)) clearKeyDrafts();
+    authError.value = errorText(error);
+  } finally {
+    authBusy.value = null;
+  }
+}
+async function confirmDeleteKey(): Promise<void> {
+  const provider = pendingAuthDelete.value;
+  pendingAuthDelete.value = null;
+  if (provider !== null) await deleteKey(provider);
+}
+function unsaved(): boolean {
+  return dirty.value || providersDirty.value || Object.values(editingKeys.value).some((key) => key.trim() !== "");
+}
 function goBack(): void {
-  if (saving.value || authBusy.value) return;
-  if (dirty.value || providersDirty.value || Object.values(editingKeys.value).some((key) => key.trim() !== "")) {
+  if (writingSettings.value) return;
+  if (unsaved()) {
     showDiscardDialog.value = true;
     return;
   }
   leaveSettings();
 }
-
 function leaveSettings(): void {
   showDiscardDialog.value = false;
-  if (typeof router.push === "function") void router.push(rpc.isConnected.value ? "/workspace" : "/");
-  else router.back();
+  leaveConfirmed = true;
+  clearKeyDrafts();
+  void router.replace("/workspace");
 }
-
-async function checkForUpdates(): Promise<void> {
-  checkingUpdate.value = true;
-  updateError.value = null;
-  updateInfo.value = null;
-  try {
-    const result = await window.pixApi.checkForUpdates();
-    if (result.success) {
-      updateInfo.value = {
-        hasUpdate: result.hasUpdate ?? false,
-        currentVersion: result.currentVersion ?? "",
-        latestVersion: result.latestVersion,
-        releaseNotes: result.releaseNotes,
-      };
-    } else {
-      updateError.value = result.error ?? "检查更新失败";
-    }
-  } catch (err) {
-    updateError.value = err instanceof Error ? err.message : String(err);
-  } finally {
-    checkingUpdate.value = false;
+onBeforeRouteLeave(() => {
+  if (leaveConfirmed || web.connection === "login") return true;
+  if (writingSettings.value) return false;
+  if (unsaved()) {
+    showDiscardDialog.value = true;
+    return false;
   }
-}
-
-async function downloadAndInstall(): Promise<void> {
-  downloading.value = true;
-  updateError.value = null;
+  return true;
+});
+watch(
+  () => authStore.sensitiveNonce,
+  () => clearKeyDrafts(),
+);
+watch(activeSection, async (section) => {
+  await nextTick();
+  if (settingsScroll.value) settingsScroll.value.scrollTop = 0;
+  if (section !== "auth") return;
   try {
-    const result = await window.pixApi.downloadUpdate();
-    if (result.success) {
-      window.pixApi.installUpdate();
-    } else {
-      updateError.value = result.error ?? "下载更新失败";
-    }
-  } catch (err) {
-    updateError.value = err instanceof Error ? err.message : String(err);
-  } finally {
-    downloading.value = false;
+    const result = await settingsStore.getCustomProviders();
+    customProviderNames.value = new Set(Object.keys(result.providers));
+  } catch {
+    // 认证页仍可显示已读到的提供商状态。
   }
-}
+});
+onMounted(() => {
+  void loadSettings();
+});
 </script>
 
 <template>
   <div class="settings-page">
     <nav ref="navigation" class="settings-sidebar" :class="{ open: navigationOpen }" aria-label="设置分类">
-      <div class="sidebar-brand"><span class="brand-mark">P</span><strong>PiX</strong><span>设置</span></div>
-      <input
-        v-model="searchQuery"
-        class="settings-search"
-        type="search"
-        placeholder="搜索设置…"
-        aria-label="搜索设置"
-      />
+      <div class="pix-brand"><img src="../assets/pix-mark.svg" width="37" height="37" alt="" /><span>PiX <small>Lite</small></span></div>
+      <input v-model="searchQuery" class="settings-search" type="search" placeholder="搜索设置…" aria-label="搜索设置" />
       <div class="navigation-groups">
         <div v-for="group in filteredGroups" :key="group.label" class="navigation-group">
           <h2>{{ group.label }}</h2>
@@ -797,229 +528,56 @@ async function downloadAndInstall(): Promise<void> {
         </div>
         <p v-if="filteredGroups.length === 0" class="empty-search">没有匹配的设置</p>
       </div>
-      <button class="sidebar-back" :disabled="saving || !!authBusy" @click="goBack"><v-icon icon="mdi-arrow-left" size="18" />返回对话</button>
+      <button class="sidebar-back" :disabled="writingSettings" @click="goBack">
+        <v-icon icon="mdi-arrow-left" size="18" />返回对话
+      </button>
     </nav>
-    <button
-      v-if="navigationOpen"
-      class="navigation-backdrop"
-      tabindex="-1"
-      aria-label="关闭设置分类"
-      @click="closeNavigation"
-    />
+    <button v-if="navigationOpen" class="navigation-backdrop" tabindex="-1" aria-label="关闭设置分类" @click="closeNavigation" />
     <main class="settings-main" :inert="navigationOpen">
-      <WindowTitlebar class="settings-topbar">
-        <button
-          ref="menuButton"
-          class="settings-mobile-menu"
-          aria-label="打开设置分类"
-          :aria-expanded="navigationOpen"
-          @click="navigationOpen = true"
-        >
+      <header class="settings-topbar">
+        <button ref="menuButton" class="settings-mobile-menu" aria-label="打开设置分类" :aria-expanded="navigationOpen" @click="navigationOpen = true">
           <v-icon icon="mdi-menu" size="20" />
         </button>
-        <button
-          class="settings-canvas-back"
-          :disabled="saving || !!authBusy"
-          aria-label="返回对话"
-          @click="goBack"
-        >
+        <button class="settings-canvas-back" :disabled="writingSettings" aria-label="返回对话" @click="goBack">
           <v-icon icon="mdi-arrow-left" size="18" />返回对话
         </button>
         <span>设置</span><span class="breadcrumb-separator">/</span><strong>{{ currentSection.label }}</strong>
-      </WindowTitlebar>
+      </header>
       <div ref="settingsScroll" class="settings-scroll">
         <div class="settings-content">
+          <p v-if="web.state?.mock" class="current-model">本地演示。这里的设置与正式服务分开保存。</p>
           <div v-if="loading" class="load-notice" role="status">正在读取设置…</div>
-          <v-alert v-if="loadError" type="error" density="compact" class="mb-4"
-            >{{ loadError }}<button class="inline-retry" @click="loadSettings">重试</button></v-alert
-          >
-          <div v-if="!loading && !piReady" class="connection-notice" role="status">
-            Agent 配置尚未读取。
-          </div>
-          <div :inert="loading || !guiReady" class="settings-panels">
+          <v-alert v-if="loadError" type="error" density="compact" class="mb-4">
+            {{ loadError }}<button class="inline-retry" @click="loadSettings">重试</button>
+          </v-alert>
+          <div :inert="loading || !loaded || writingSettings" class="settings-panels">
             <section v-show="activeSection === 'general'" class="section-panel" aria-label="general">
-              <h1 class="section-title">{{ sections.find((section) => section.key === "general")?.label }}</h1>
-              <p class="section-desc">{{ sections.find((section) => section.key === "general")?.description }}</p>
-              <SettingsGroup title="权限">
-                <SettingsRow
-                  title="默认执行模式"
-                  control-id="setting-executionMode"
-                  :description="executionModeDescription"
-                >
-                  <v-select
-                    v-model="executionMode"
-                    data-test="execution-mode-select"
-                    id="setting-executionMode"
-                    aria-label="默认执行模式"
-                    density="compact"
-                    :items="executionModeItems"
-                    item-title="title"
-                    item-value="value"
-                    hide-details
-                    :disabled="!piReady"
-                  />
-                </SettingsRow>
-                <SettingsRow
-                  title="目标验证提醒"
-                  control-id="setting-verificationGate"
-                  description="活跃目标修改文件后，自动提醒 Agent 检查结果。"
-                >
-                  <v-switch
-                    v-model="verificationGate"
-                    id="setting-verificationGate"
-                    aria-label="目标验证提醒"
-                    density="compact"
-                    label="目标验证提醒"
-                    hide-details
-                    :disabled="!piReady"
-                  />
-                </SettingsRow>
-              </SettingsGroup>
+              <h1 class="section-title">常规</h1>
+              <p class="section-desc">选择新对话的思考强度，也可以立即用于当前对话。</p>
               <SettingsGroup title="对话">
-                <SettingsRow
-                  title="默认思考强度"
-                  control-id="setting-defaultThinkingLevel"
-                  description="新会话采用的推理深度，可在对话中调整。"
-                >
+                <SettingsRow title="默认思考强度" control-id="setting-defaultThinkingLevel" description="新会话采用的推理深度。">
                   <v-select
                     v-model="defaultThinkingLevel"
                     id="setting-defaultThinkingLevel"
                     aria-label="默认思考强度"
                     density="compact"
-                    :items="thinkingLevelItems"
+                    :items="supportedThinking"
                     item-title="title"
                     item-value="value"
                     hide-details
                   />
                 </SettingsRow>
-                <SettingsRow
-                  title="运行中的引导消息"
-                  control-id="setting-steeringMode"
-                  description="Agent 运行时发送的新消息如何进入当前流程。"
-                >
-                  <v-select
-                    v-model="steeringMode"
-                    id="setting-steeringMode"
-                    aria-label="运行中的引导消息"
-                    density="compact"
-                    :items="steeringModeItems"
-                    item-title="title"
-                    item-value="value"
-                    hide-details
-                    :disabled="!piReady"
-                  />
-                </SettingsRow>
-                <SettingsRow
-                  title="后续消息"
-                  control-id="setting-followUpMode"
-                  description="本轮结束后，如何处理等待中的消息。"
-                >
-                  <v-select
-                    v-model="followUpMode"
-                    id="setting-followUpMode"
-                    aria-label="后续消息"
-                    density="compact"
-                    :items="steeringModeItems"
-                    item-title="title"
-                    item-value="value"
-                    hide-details
-                    :disabled="!piReady"
-                  />
+                <SettingsRow title="当前对话" :description="web.state ? '正在使用的思考强度为' + thinkingLevelLabel(web.state.session.thinkingLevel) + '。' : ''">
+                  <v-btn variant="outlined" :disabled="loading || saving" @click="useThinkingForSession">用于当前对话</v-btn>
                 </SettingsRow>
               </SettingsGroup>
-              <SettingsGroup title="上下文与启动">
-                <SettingsRow
-                  title="自动压缩上下文"
-                  control-id="setting-autoCompact"
-                  description="接近上下文容量上限时自动压缩。"
-                >
-                  <v-switch
-                    v-model="autoCompact"
-                    id="setting-autoCompact"
-                    aria-label="自动压缩上下文"
-                    density="compact"
-                    label="自动压缩上下文"
-                    hide-details
-                    :disabled="!piReady"
-                  />
-                </SettingsRow>
-                <SettingsRow
-                  title="新会话默认主动压缩"
-                  control-id="setting-defaultAcp"
-                  description="仅影响新建的空会话，当前会话可在对话中切换。"
-                >
-                  <v-switch
-                    v-model="defaultAcp"
-                    id="setting-defaultAcp"
-                    aria-label="新会话默认主动压缩"
-                    density="compact"
-                    label="新会话默认主动压缩"
-                    hide-details
-                    data-test="default-acp-switch"
-                  />
-                </SettingsRow>
-                <SettingsRow title="安静启动" control-id="setting-quietStartup" description="减少启动时的提示信息。">
-                  <v-switch
-                    v-model="quietStartup"
-                    id="setting-quietStartup"
-                    aria-label="安静启动"
-                    density="compact"
-                    label="安静启动"
-                    hide-details
-                    :disabled="!piReady"
-                  />
-                </SettingsRow>
-              </SettingsGroup>
-            </section>
-            <section v-show="activeSection === 'plan'" class="section-panel" aria-label="plan">
-              <h1 class="section-title">{{ sections.find((section) => section.key === "plan")?.label }}</h1>
-              <p class="section-desc">{{ sections.find((section) => section.key === "plan")?.description }}</p>
-              <SettingsGroup title="规划">
-                <SettingsRow
-                  title="规划模型"
-                  control-id="setting-planModelKey"
-                  description="未指定时继承当前会话模型。"
-                >
-                  <v-select
-                    v-model="planModelKey"
-                    id="setting-planModelKey"
-                    aria-label="规划模型"
-                    density="compact"
-                    :items="planModelItems"
-                    item-title="title"
-                    item-value="value"
-                    hide-details
-                    data-test="plan-model-select"
-                  />
-                </SettingsRow>
-                <SettingsRow
-                  title="规划思考强度"
-                  control-id="setting-planThinkingLevel"
-                  description="未指定时继承会话默认。"
-                >
-                  <v-select
-                    v-model="planThinkingLevel"
-                    id="setting-planThinkingLevel"
-                    aria-label="规划思考强度"
-                    density="compact"
-                    :items="planThinkingLevelItems"
-                    item-title="title"
-                    item-value="value"
-                    hide-details
-                    data-test="plan-thinking-select"
-                  />
-                </SettingsRow>
-              </SettingsGroup>
+              <p v-if="modelError" class="save-feedback error">{{ modelError }}</p>
             </section>
             <section v-show="activeSection === 'images'" class="section-panel" aria-label="images">
-              <h1 class="section-title">{{ sections.find((section) => section.key === "images")?.label }}</h1>
-              <p class="section-desc">{{ sections.find((section) => section.key === "images")?.description }}</p>
+              <h1 class="section-title">图片理解</h1>
+              <p class="section-desc">管理图片输入与辅助视觉模型。</p>
               <SettingsGroup title="图片输入">
-                <SettingsRow
-                  title="自动调整图片大小"
-                  control-id="setting-imageAutoResize"
-                  description="发送前自动缩放大图片。"
-                >
+                <SettingsRow title="自动调整图片大小" control-id="setting-imageAutoResize" description="发送前自动缩放大图片。">
                   <v-switch
                     v-model="imageAutoResize"
                     id="setting-imageAutoResize"
@@ -1027,50 +585,29 @@ async function downloadAndInstall(): Promise<void> {
                     density="compact"
                     label="自动调整图片大小"
                     hide-details
-                    :disabled="!piReady"
                   />
                 </SettingsRow>
-                <SettingsRow
-                  title="阻止图片"
-                  control-id="setting-blockImages"
-                  description="阻止向任何模型发送图片，优先于眼睛模型。"
-                >
-                  <v-switch
-                    v-model="blockImages"
-                    id="setting-blockImages"
-                    aria-label="阻止图片"
-                    density="compact"
-                    label="阻止图片"
-                    hide-details
-                    :disabled="!piReady"
-                  />
+                <SettingsRow title="阻止图片" control-id="setting-blockImages" description="阻止向任何模型发送图片，优先于辅助视觉模型。">
+                  <v-switch v-model="blockImages" id="setting-blockImages" aria-label="阻止图片" density="compact" label="阻止图片" hide-details />
                 </SettingsRow>
               </SettingsGroup>
-              <SettingsGroup title="眼睛模型">
-                <SettingsRow
-                  title="启用眼睛模型"
-                  control-id="setting-takeHerEyesEnabled"
-                  description="主模型不支持图片时，使用视觉模型生成图片上下文。"
-                >
+              <SettingsGroup title="辅助视觉模型">
+                <SettingsRow title="启用辅助视觉模型" control-id="setting-takeHerEyesEnabled" description="主模型不支持图片时，使用视觉模型生成图片上下文。">
                   <v-switch
                     v-model="takeHerEyesEnabled"
                     id="setting-takeHerEyesEnabled"
-                    aria-label="启用眼睛模型"
+                    aria-label="启用辅助视觉模型"
                     density="compact"
-                    label="启用眼睛模型"
+                    label="启用辅助视觉模型"
                     hide-details
                     :disabled="blockImages"
                   />
                 </SettingsRow>
-                <SettingsRow
-                  title="眼睛模型"
-                  control-id="setting-takeHerEyesModel"
-                  description="仅显示已认证且支持图片输入的模型。"
-                >
+                <SettingsRow title="辅助视觉模型" control-id="setting-takeHerEyesModel" description="只列出当前可用且支持图片的模型。">
                   <v-select
                     v-model="takeHerEyesModel"
                     id="setting-takeHerEyesModel"
-                    aria-label="眼睛模型"
+                    aria-label="辅助视觉模型"
                     density="compact"
                     :items="visionModelItems"
                     item-title="title"
@@ -1082,182 +619,44 @@ async function downloadAndInstall(): Promise<void> {
                 </SettingsRow>
               </SettingsGroup>
             </section>
-            <section v-show="activeSection === 'environment'" class="section-panel" aria-label="environment">
-              <h1 class="section-title">{{ sections.find((section) => section.key === "environment")?.label }}</h1>
-              <p class="section-desc">{{ sections.find((section) => section.key === "environment")?.description }}</p>
-              <SettingsGroup title="Shell 与网络">
-                <SettingsRow
-                  title="Shell 路径"
-                  control-id="setting-shellPath"
-                  wide
-                >
-                  <v-text-field
-                    v-model="shellPath"
-                    id="setting-shellPath"
-                    aria-label="Shell 路径"
-                    density="compact"
-                    hide-details="auto"
-                    :disabled="!piReady"
-                    placeholder="自动检测"
-                  />
-                </SettingsRow>
-                <SettingsRow
-                  title="Shell 命令前缀"
-                  control-id="setting-shellCommandPrefix"
-                  description="每个 Bash 命令的前缀。"
-                  wide
-                >
-                  <v-text-field
-                    v-model="shellCommandPrefix"
-                    id="setting-shellCommandPrefix"
-                    aria-label="Shell 命令前缀"
-                    density="compact"
-                    hide-details="auto"
-                    :disabled="!piReady"
-                    placeholder="无"
-                  />
-                </SettingsRow>
-                <SettingsRow title="npm 命令" control-id="setting-npmCommand" description="命令与参数使用空格分隔。">
-                  <v-text-field
-                    v-model="npmCommand"
-                    id="setting-npmCommand"
-                    aria-label="npm 命令"
-                    density="compact"
-                    hide-details="auto"
-                    :disabled="!piReady"
-                    placeholder="npm"
-                  />
-                </SettingsRow>
-                <SettingsRow
-                  title="HTTP 空闲超时（毫秒）"
-                  control-id="setting-httpIdleTimeoutMs"
-                  description="0 使用服务器默认值。"
-                >
-                  <v-text-field
-                    v-model.number="httpIdleTimeoutMs"
-                    id="setting-httpIdleTimeoutMs"
-                    aria-label="HTTP 空闲超时（毫秒）"
-                    density="compact"
-                    type="number"
-                    hide-details="auto"
-                    :disabled="!piReady"
-                    min="0"
-                  />
-                </SettingsRow>
-              </SettingsGroup>
-            </section>
-            <section v-show="activeSection === 'resources'" class="section-panel" aria-label="resources">
-              <h1 class="section-title">{{ sections.find((section) => section.key === "resources")?.label }}</h1>
-              <p class="section-desc">{{ sections.find((section) => section.key === "resources")?.description }}</p>
-              <SettingsGroup title="资源路径">
-                <SettingsRow
-                  title="扩展路径"
-                  control-id="setting-extensionPaths"
-                  description="逗号分隔的扩展文件或目录路径。"
-                  wide
-                >
-                  <v-text-field
-                    v-model="extensionPaths"
-                    id="setting-extensionPaths"
-                    aria-label="扩展路径"
-                    density="compact"
-                    hide-details="auto"
-                    :disabled="!piReady"
-                  />
-                </SettingsRow>
-                <SettingsRow
-                  title="技能路径"
-                  control-id="setting-skillPaths"
-                  description="逗号分隔的技能目录路径。"
-                  wide
-                >
-                  <v-text-field
-                    v-model="skillPaths"
-                    id="setting-skillPaths"
-                    aria-label="技能路径"
-                    density="compact"
-                    hide-details="auto"
-                    :disabled="!piReady"
-                  />
-                </SettingsRow>
-                <SettingsRow
-                  title="提示模板路径"
-                  control-id="setting-promptTemplatePaths"
-                  description="逗号分隔的提示模板目录路径。"
-                  wide
-                >
-                  <v-text-field
-                    v-model="promptTemplatePaths"
-                    id="setting-promptTemplatePaths"
-                    aria-label="提示模板路径"
-                    density="compact"
-                    hide-details="auto"
-                    :disabled="!piReady"
-                  />
-                </SettingsRow>
-                <SettingsRow
-                  title="主题路径"
-                  control-id="setting-themePaths"
-                  description="逗号分隔的主题目录路径。"
-                  wide
-                >
-                  <v-text-field
-                    v-model="themePaths"
-                    id="setting-themePaths"
-                    aria-label="主题路径"
-                    density="compact"
-                    hide-details="auto"
-                    :disabled="!piReady"
-                  />
-                </SettingsRow>
-              </SettingsGroup>
-              <SettingsGroup title="加载">
-                <SettingsRow
-                  title="启用技能命令"
-                  control-id="setting-enableSkillCommands"
-                  description="允许技能注册斜杠命令。"
-                >
-                  <v-switch
-                    v-model="enableSkillCommands"
-                    id="setting-enableSkillCommands"
-                    aria-label="启用技能命令"
-                    density="compact"
-                    label="启用技能命令"
-                    hide-details
-                    :disabled="!piReady"
-                  />
-                </SettingsRow>
-                <SettingsRow title="重新加载资源"
-                  ><v-btn
-                    variant="outlined"
-                    :loading="reloadingResources"
-                    :disabled="!rpc.isConnected.value"
-                    @click="reloadResources"
-                    >重新加载资源</v-btn
-                  ></SettingsRow
-                >
-                <p v-if="resourceFeedback" class="resource-feedback" :class="{ error: resourceError }" role="status">
-                  {{ resourceFeedback }}
-                </p></SettingsGroup
-              >
-            </section>
             <section v-show="activeSection === 'model'" class="section-panel" aria-label="model">
-              <h1 class="section-title">{{ sections.find((section) => section.key === "model")?.label }}</h1>
-              <p class="section-desc">{{ sections.find((section) => section.key === "model")?.description }}</p>
+              <h1 class="section-title">模型与连接</h1>
+              <p class="section-desc">选择写作时使用的模型，也可以在这里调整连接方式。</p>
+              <div v-if="loaded && !loading && !settingsStore.models.length" class="setup">
+                <strong>还没有可用的模型</strong>
+                <p>使用内置服务时，先添加 API 密钥。有自己的接口地址时，请添加自定义提供商。</p>
+                <button type="button" @click="selectSection('auth')">添加 API 密钥</button>
+                <button type="button" @click="selectSection('custom')">自定义提供商</button>
+              </div>
+              <p v-else-if="web.state?.session.model" class="current-model">当前对话使用 {{ web.state.session.model.provider }} / {{ web.state.session.model.id }}</p>
+              <p v-else-if="loaded && !loading" class="current-model">请选择一个可用模型，然后点击「用于当前对话」。</p>
+              <SettingsGroup title="默认模型">
+                <SettingsRow title="默认模型" control-id="setting-defaultModel" description="新会话使用的模型。留空则不指定。" wide>
+                  <v-select
+                    v-model="selectedModelKey"
+                    id="setting-defaultModel"
+                    aria-label="默认模型"
+                    density="compact"
+                    :items="modelItems"
+                    item-title="title"
+                    item-value="value"
+                    hide-details
+                    no-data-text="没有可用模型"
+                  />
+                </SettingsRow>
+                <SettingsRow title="当前对话" description="立即切换，并将它设为新对话的默认模型。">
+                  <v-btn variant="outlined" :disabled="loading || saving || !defaultProvider || !defaultModel" @click="useModelForSession">用于当前对话</v-btn>
+                </SettingsRow>
+              </SettingsGroup>
+              <p v-if="modelError" class="save-feedback error">{{ modelError }}</p>
               <SettingsGroup title="模型目录">
-                <SettingsRow
-                  title="启用的模型"
-                  control-id="setting-enabledModels"
-                  description="逗号分隔的 glob 规则；留空启用所有模型。"
-                  wide
-                >
+                <SettingsRow title="启用的模型" control-id="setting-enabledModels" description="多个范围用逗号分开，留空显示所有可用模型。" wide>
                   <v-text-field
                     v-model="enabledModels"
                     id="setting-enabledModels"
                     aria-label="启用的模型"
                     density="compact"
                     hide-details="auto"
-                    :disabled="!piReady"
                     placeholder="anthropic/*, openai/gpt-5*"
                   />
                 </SettingsRow>
@@ -1273,33 +672,30 @@ async function downloadAndInstall(): Promise<void> {
                     item-title="title"
                     item-value="value"
                     hide-details
-                    :disabled="!piReady"
                   />
                 </SettingsRow>
                 <SettingsRow title="自动重试" control-id="setting-retryEnabled" description="自动重试失败的 API 请求。">
-                  <v-switch
-                    v-model="retryEnabled"
-                    id="setting-retryEnabled"
-                    aria-label="自动重试"
-                    density="compact"
-                    label="自动重试"
-                    hide-details
-                    :disabled="!piReady"
-                  />
+                  <v-switch v-model="retryEnabled" id="setting-retryEnabled" aria-label="自动重试" density="compact" label="自动重试" hide-details />
                 </SettingsRow>
               </SettingsGroup>
             </section>
-            <div v-show="activeSection === 'custom'" class="section-panel"><CustomProviders @dirty-change="providersDirty = $event" /></div>
-            <div v-show="activeSection === 'mcp'" class="section-panel"><McpSettings /></div>
+            <div v-show="activeSection === 'custom'" class="section-panel">
+              <CustomProviders
+                @dirty-change="providersDirty = $event"
+                @saving-change="providersSaving = $event"
+                @saved="web.connection === 'offline' && web.sync()"
+              />
+            </div>
             <section v-show="activeSection === 'auth'" class="section-panel" aria-label="auth">
-              <h1 class="section-title">{{ sections.find((section) => section.key === "auth")?.label }}</h1>
-              <p class="section-desc">{{ sections.find((section) => section.key === "auth")?.description }}</p>
+              <h1 class="section-title">API 密钥</h1>
+              <p class="section-desc">配置内置提供商的 API 密钥。密钥不会回显，也不会写入浏览器存储。</p>
               <v-alert v-if="authError" type="error" density="compact" class="mb-4">{{ authError }}</v-alert>
+              <input v-model="providerFilter" class="provider-filter" type="search" placeholder="查找提供商，如 OpenAI" aria-label="查找提供商" />
               <div v-if="!authStore.isLoaded" class="auth-notice"><p>模型提供商列表尚未读取。</p></div>
-              <div v-else-if="authStore.providerCount === 0" class="auth-notice"><p>未检测到模型提供商。</p></div>
+              <div v-else-if="Object.keys(filteredProviders).length === 0" class="auth-notice"><p>没有找到匹配的提供商。</p></div>
               <div v-else class="auth-list">
                 <v-card
-                  v-for="(status, provider) in authStore.authStatus"
+                  v-for="(status, provider) in filteredProviders"
                   :key="provider"
                   :border="status.configured ? 'success' : undefined"
                   variant="outlined"
@@ -1310,7 +706,6 @@ async function downloadAndInstall(): Promise<void> {
                     role="button"
                     tabindex="0"
                     :aria-expanded="editingProvider === provider"
-                    :aria-controls="`auth-edit-${provider}`"
                     @keydown.enter="toggleEditProvider(provider)"
                     @keydown.space.prevent="toggleEditProvider(provider)"
                     @click="toggleEditProvider(provider)"
@@ -1329,35 +724,23 @@ async function downloadAndInstall(): Promise<void> {
                       >前往「自定义提供商」管理密钥</span>
                     </div>
                     <div class="auth-status-info">
-                      <v-icon
-                        size="small"
-                        :color="status.configured ? 'success' : undefined"
-                        :icon="status.configured ? 'mdi-check-circle' : 'mdi-circle-outline'"
-                      />
-                      <span class="auth-status-text">{{ status.configured ? "已配置" : "未配置" }}</span>
-                      <span v-if="status.source" class="auth-source">来源 {{ status.source }}</span>
-                      <v-icon
-                        v-if="customProviderNames.has(provider)"
-                        size="small"
-                        class="ml-2"
-                        icon="mdi-lock-outline"
-                      />
-                      <v-icon v-else size="small" class="ml-2">{{
-                        editingProvider === provider ? "mdi-chevron-up" : "mdi-chevron-down"
-                      }}</v-icon>
+                      <v-icon size="small" :color="status.configured ? 'success' : undefined" :icon="status.configured ? 'mdi-check-circle' : 'mdi-circle-outline'" />
+                      <span class="auth-status-text">{{ status.configured ? "已配置" : status.source === "environment" ? "使用环境变量" : "未配置" }}</span>
+                      <span v-if="status.source && status.source !== 'environment'" class="auth-source">{{ status.source === 'stored' ? '保存在服务器上' : '来自配置' }}</span>
                     </div>
                   </div>
-                  <div v-if="editingProvider === provider" class="auth-edit-row" :id="`auth-edit-${provider}`">
+                  <div v-if="editingProvider === provider" class="auth-edit-row">
                     <v-text-field
                       v-model="editingKeys[provider]"
                       type="password"
                       aria-label="API 密钥"
+                      autocomplete="off"
                       :disabled="customProviderNames.has(provider) || saving || !!authBusy"
-                      :placeholder="status.configured ? '输入新密钥以替换...' : '粘贴 API 密钥...'"
+                        :placeholder="status.configured ? '输入新密钥以替换' : '粘贴 API 密钥'"
                       hide-details
                       density="comfortable"
-                      @keydown.enter="saveKey(provider)"
                       class="mb-3"
+                      @keydown.enter="saveKey(provider)"
                     />
                     <div class="auth-btn-group">
                       <v-btn
@@ -1367,8 +750,7 @@ async function downloadAndInstall(): Promise<void> {
                         :loading="authBusy === provider"
                         :disabled="saving || !!authBusy || customProviderNames.has(provider) || !editingKeys[provider]?.trim()"
                         @click="saveKey(provider)"
-                        >保存</v-btn
-                      >
+                      >保存</v-btn>
                       <v-btn
                         v-if="status.configured"
                         size="small"
@@ -1376,101 +758,53 @@ async function downloadAndInstall(): Promise<void> {
                         variant="text"
                         :disabled="saving || !!authBusy || customProviderNames.has(provider)"
                         @click="pendingAuthDelete = provider"
-                        >删除</v-btn
-                      >
+                      >删除</v-btn>
                     </div>
                   </div>
                 </v-card>
               </div>
             </section>
             <section v-show="activeSection === 'advanced'" class="section-panel" aria-label="advanced">
-              <h1 class="section-title">{{ sections.find((section) => section.key === "advanced")?.label }}</h1>
-              <p class="section-desc">{{ sections.find((section) => section.key === "advanced")?.description }}</p>
-              <SettingsGroup title="交互与使用数据">
-                <SettingsRow
-                  title="自动补全最大显示数"
-                  control-id="setting-autocompleteMaxVisible"
-                  description="显示 3–20 条补全建议。"
-                >
-                  <v-text-field
-                    v-model.number="autocompleteMaxVisible"
-                    id="setting-autocompleteMaxVisible"
-                    aria-label="自动补全最大显示数"
+              <h1 class="section-title">高级</h1>
+              <p class="section-desc">任务运行时可以查看设置，请在结束后保存修改。</p>
+              <SettingsGroup title="权限">
+                <SettingsRow title="默认执行模式" control-id="setting-executionMode" :description="executionModeDescription">
+                  <v-select
+                    v-model="executionMode"
+                    data-test="execution-mode-select"
+                    id="setting-executionMode"
+                    aria-label="默认执行模式"
                     density="compact"
-                    type="number"
-                    hide-details="auto"
-                    :disabled="!piReady"
-                    min="3"
-                    max="20"
-                  />
-                </SettingsRow>
-                <SettingsRow
-                  title="匿名使用数据"
-                  control-id="setting-enableProductAnalytics"
-                  description="收集匿名规划使用数据，默认关闭。"
-                >
-                  <v-switch
-                    v-model="enableProductAnalytics"
-                    id="setting-enableProductAnalytics"
-                    aria-label="匿名使用数据"
-                    density="compact"
-                    label="匿名使用数据"
+                    :items="executionModeItems"
+                    item-title="title"
+                    item-value="value"
                     hide-details
-                    data-test="analytics-switch"
                   />
                 </SettingsRow>
               </SettingsGroup>
-              <SettingsGroup title="应用更新">
-                <div class="update-section">
-                  <div class="setting-subheader">
-                    <v-icon size="20" icon="mdi-update" />
-                    <div>
-                      <div class="setting-subtitle">应用更新</div>
-                      <div class="setting-caption">检查并安装最新版本。</div>
-                    </div>
-                  </div>
-                  <div class="update-actions">
-                    <v-btn
-                      variant="outlined"
-                      :loading="checkingUpdate"
-                      :disabled="downloading"
-                      @click="checkForUpdates"
-                    >
-                      检查更新
-                    </v-btn>
-                    <v-btn
-                      v-if="updateInfo?.hasUpdate"
-                      color="primary"
-                      variant="tonal"
-                      :loading="downloading"
-                      :disabled="checkingUpdate"
-                      @click="downloadAndInstall"
-                    >
-                      下载并安装
-                    </v-btn>
-                  </div>
-                  <div v-if="updateInfo && !updateInfo.hasUpdate" class="update-status success">
-                    <v-icon size="small" icon="mdi-check-circle" />
-                    <span>当前已是最新版本 ({{ updateInfo.currentVersion }})</span>
-                  </div>
-                  <div v-if="updateInfo?.hasUpdate" class="update-status info">
-                    <v-icon size="small" icon="mdi-information" />
-                    <span>发现新版本 {{ updateInfo.latestVersion }} (当前: {{ updateInfo.currentVersion }})</span>
-                  </div>
-                  <div v-if="updateError" class="update-status error">
-                    <v-icon size="small" icon="mdi-alert-circle" />
-                    <span>{{ updateError }}</span>
-                  </div>
-                </div>
+              <SettingsGroup title="上下文">
+                <SettingsRow title="自动压缩上下文" control-id="setting-autoCompact" description="接近上下文容量上限时自动压缩。">
+                  <v-switch
+                    v-model="autoCompact"
+                    id="setting-autoCompact"
+                    aria-label="自动压缩上下文"
+                    density="compact"
+                    label="自动压缩上下文"
+                    hide-details
+                  />
+                </SettingsRow>
+                <SettingsRow title="新会话默认主动压缩" control-id="setting-defaultAcp" description="仅影响新建的对话，已开始的对话保持原设置。">
+                  <v-switch
+                    v-model="defaultAcp"
+                    id="setting-defaultAcp"
+                    aria-label="新会话默认主动压缩"
+                    density="compact"
+                    label="新会话默认主动压缩"
+                    hide-details
+                    data-test="default-acp-switch"
+                  />
+                </SettingsRow>
               </SettingsGroup>
-              <SettingsGroup title="诊断信息">
-                <div class="advanced-info">
-                  <div class="info-row"><span>集成方式</span><span>AgentSession 进程内直连</span></div>
-                  <div class="info-row"><span>数据目录</span><code>~/.pi/agent/</code></div>
-                  <div class="info-row"><span>会话存储</span><code>~/.pi/agent/sessions/</code></div>
-                  <div class="info-row"><span>设置文件</span><code>~/.pi/agent/settings.json</code></div>
-                </div></SettingsGroup
-              >
             </section>
           </div>
         </div>
@@ -1478,28 +812,26 @@ async function downloadAndInstall(): Promise<void> {
       <footer class="settings-actions">
         <div class="save-feedback" role="status" :class="{ error: saveError }">
           <span v-if="saveError">{{ saveError }}</span>
-          <span v-else-if="saving">正在保存…</span>
+          <span v-else-if="writingSettings">正在保存…</span>
           <span v-else-if="dirty || providersDirty">有未保存的修改</span>
-          <span v-else-if="saved">{{ piReady ? "已保存" : "应用设置已保存" }}</span>
+          <span v-else-if="saved">已保存</span>
           <span v-else-if="activeSection === 'custom'">提供商配置单独保存</span>
           <span v-else-if="activeSection === 'auth'">密钥单独保存</span>
-          <span v-else-if="activeSection === 'mcp'">编辑配置文件后刷新连接</span>
           <span v-else>尚未修改</span>
         </div>
         <v-btn
-          v-if="!['custom', 'auth', 'mcp'].includes(activeSection)"
+          v-if="activeSection !== 'custom' && activeSection !== 'auth'"
           color="primary"
           variant="flat"
           :loading="saving"
-          :disabled="loading || !guiReady || saving"
+          :disabled="loading || !loaded || writingSettings || !dirty"
           @click="saveSettings"
-          >保存设置</v-btn
-        >
+        >保存设置</v-btn>
       </footer>
     </main>
     <v-dialog v-model="showDiscardDialog" max-width="420">
       <v-card title="放弃未保存的修改？">
-        <v-card-text>离开后，未保存的设置和密钥输入将丢失。</v-card-text>
+        <v-card-text>可以留在本页继续编辑。放弃后，未保存的设置和密钥输入会丢掉。</v-card-text>
         <v-card-actions>
           <v-spacer />
           <v-btn variant="text" @click="showDiscardDialog = false">继续编辑</v-btn>
@@ -1519,465 +851,117 @@ async function downloadAndInstall(): Promise<void> {
     </v-dialog>
   </div>
 </template>
+
 <style scoped>
 .settings-page {
   height: 100%;
   display: flex;
   overflow: hidden;
   position: relative;
-  background: white;
+  background: var(--pix-bg-app);
+  --pad: clamp(20px, 4vw, 52px);
 }
 .settings-sidebar {
-  width: 258px;
-  flex: 0 0 258px;
+  width: var(--pix-left-width);
+  flex: none;
   display: flex;
   flex-direction: column;
   min-height: 0;
   border-right: 1px solid var(--pix-border-light);
   background: var(--pix-bg-left);
 }
-.sidebar-brand {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  min-height: 76px;
-  padding: 0 22px;
-  -webkit-app-region: drag;
-}
-.sidebar-brand strong {
-  font-size: 22px;
-}
-.sidebar-brand > span:last-child {
-  border-left: 1px solid var(--pix-border);
-  padding-left: 12px;
-  margin-left: 3px;
+.pix-brand { min-height: 86px; padding: 0 22px; }
+.settings-search, .provider-filter {
+  height: 45px;
+  flex-shrink: 0;
+  padding: 0 14px;
+  background: #ffffffad;
+  border: 1px solid #d8e1d8;
+  border-radius: 10px;
   font-size: 16px;
-  font-weight: 600;
 }
-.brand-mark {
-  width: 30px;
-  height: 30px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  background: var(--pix-accent);
-  color: white;
-  border-radius: 9px;
-  font-size: 23px;
-  font-weight: 600;
-}
-.settings-search {
-  height: 38px;
-  min-height: 38px;
-  margin: 0 16px 16px;
-  padding: 0 12px;
-  background: white;
-  border: 1px solid var(--pix-border);
-  border-radius: 8px;
-  font-size: 13px;
-}
-.navigation-groups {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  padding: 0 12px 20px;
-}
-.navigation-group {
-  margin-bottom: 16px;
-}
-.navigation-group h2 {
-  padding: 10px 12px;
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--pix-text-secondary);
-}
-.sidebar-item {
+.settings-search { margin: 0 17px 14px; }
+.provider-filter { width: 100%; margin: 0 0 20px; }
+.navigation-groups { flex: 1; min-height: 0; overflow-y: auto; padding: 0 16px 20px; }
+.navigation-group { margin-bottom: 12px; }
+.navigation-group h2 { padding: 10px 12px; font-size: 14px; font-weight: 500; color: var(--pix-text-muted); }
+.sidebar-item, .sidebar-back {
   display: flex;
   align-items: center;
   gap: 12px;
   width: 100%;
-  min-height: 40px;
-  padding: 10px 13px;
-  border-radius: 7px;
-  font-size: 14px;
+  min-height: 46px;
+  padding: 9px 13px;
+  border-radius: 10px;
+  font-size: 16px;
   text-align: left;
+  margin-bottom: 2px;
 }
-.sidebar-item.active {
-  color: var(--pix-accent);
-  background: #eeeaf9;
-  font-weight: 600;
-}
-.sidebar-item:hover {
-  background: var(--pix-accent-light);
-}
-.sidebar-back {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-height: 65px;
-  border-top: 1px solid var(--pix-border-light);
-  padding: 0 24px;
-  font-size: 14px;
-}
-.sidebar-back:hover {
-  color: var(--pix-accent);
-}
-.settings-main {
-  flex: 1;
-  min-width: 0;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-}
+.sidebar-item:hover, .sidebar-back:hover { background: #e4ece3; }
+.sidebar-item.active { color: var(--pix-accent-hover); background: var(--pix-bg-active); font-weight: 600; }
+.sidebar-back { min-height: 68px; border-top: 1px solid var(--pix-border); padding: 0 28px; border-radius: 0; }
+.settings-main { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
 .settings-topbar {
-  --pix-titlebar-padding: 38px;
+  display: flex;
   gap: 12px;
-  font-size: 14px;
-}
-.settings-topbar strong {
-  font-weight: 600;
-}
-.breadcrumb-separator {
-  color: var(--pix-text-muted);
-}
-.settings-mobile-menu {
-  display: none;
-  width: 30px;
-  height: 30px;
   align-items: center;
-  justify-content: center;
-  -webkit-app-region: no-drag;
+  min-height: 66px;
+  padding: 0 32px;
+  border-bottom: 1px solid var(--pix-border-light);
+  font-size: 16px;
 }
-.settings-canvas-back {
-  display: none;
-  align-items: center;
-  gap: 4px;
-  height: 30px;
-  padding: 0 8px;
-  border-radius: 6px;
-  font-size: 13px;
-  color: var(--pix-text-secondary);
-  -webkit-app-region: no-drag;
-  flex-shrink: 0;
-}
-.settings-canvas-back:hover:not(:disabled) {
-  color: var(--pix-accent);
-  background: var(--pix-bg-hover, rgba(0, 0, 0, 0.04));
-}
-.settings-canvas-back:disabled {
-  opacity: 0.45;
-}
-.settings-panels[inert] {
-  opacity: 0.55;
-  filter: grayscale(0.08);
-}
-.settings-panels[inert] :deep(.v-field),
-.settings-panels[inert] :deep(.v-btn),
-.settings-panels[inert] :deep(.v-selection-control),
-.settings-panels[inert] :deep(.v-switch),
-.settings-panels[inert] :deep(.v-select) {
-  opacity: 0.9;
-}
-.settings-scroll {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-}
-.settings-content {
-  max-width: 1080px;
-  margin: 0 auto;
-  padding: 32px 44px;
-}
-.section-panel {
-  width: 100%;
-  min-width: 0;
-}
-.section-title,
-.settings-content :deep(.section-title) {
-  font-size: 26px;
-  font-weight: 600;
-  margin: 0 0 6px;
-  line-height: 1.4;
-}
-.section-desc,
-.settings-content :deep(.section-desc) {
-  font-size: 12.5px;
-  color: #747b87;
-  margin-bottom: 30px;
-  line-height: 1.7;
-}
+.settings-mobile-menu, .settings-canvas-back { display: none; }
+.breadcrumb-separator { color: var(--pix-text-muted); }
+.settings-scroll { flex: 1; min-height: 0; overflow-y: auto; }
+.settings-content { max-width: 970px; margin: 0 auto; padding: 36px var(--pad); }
+.section-title, .settings-content :deep(.section-title) { font-size: 28px; font-weight: 600; margin: 0 0 6px; line-height: 1.4; }
+.section-desc, .settings-content :deep(.section-desc) { font-size: 16px; color: var(--pix-text-muted); margin-bottom: 26px; line-height: 1.7; }
+.current-model { background: #e9f1e8; padding: 12px 17px; border-radius: 12px; overflow-wrap: anywhere; color: var(--pix-accent); margin-bottom: 24px; font-size: 16px; }
+.setup { padding: 18px 21px; border-radius: 15px; background: #eaf1e9; margin-bottom: 28px; font-size: 16px; }
+.setup strong { font-size: 18px; }
+.setup p { margin: 6px 0; color: var(--pix-text-secondary); }
+.setup button { font-size: 16px; background: var(--pix-accent); color: white; min-height: 44px; padding: 0 15px; border-radius: 10px; margin: 8px 10px 0 0; }
+.setup button + button { color: var(--pix-accent); background: #fff; }
+.setup button:hover { box-shadow: 0 2px 9px #35604422; }
 .settings-actions {
-  min-height: 65px;
+  min-height: 72px;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  padding: 12px 44px;
-  border-top: 1px solid var(--pix-border-light);
-  flex-shrink: 0;
-}
-.save-feedback {
-  font-size: 13px;
-  overflow-wrap: anywhere;
-  min-width: 0;
-}
-.save-feedback.error {
-  color: var(--pix-error);
-}
-.resource-feedback {
-  padding: 10px 0;
-  font-size: 13px;
-  color: var(--pix-success);
-}
-.resource-feedback.error {
-  color: var(--pix-error);
-}
-.settings-actions .v-btn {
-  min-width: 104px;
-  height: 34px;
-  font-size: 13px;
-  flex-shrink: 0;
-}
-.load-notice,
-.connection-notice {
-  padding: 12px 14px;
-  margin-bottom: 20px;
-  background: var(--pix-bg-code);
-  border: 1px solid var(--pix-border);
-  border-radius: 8px;
-  font-size: 13px;
-}
-.inline-retry {
-  margin-left: 12px;
-  color: var(--pix-accent);
-  font-size: 13px;
-}
-.empty-search {
-  padding: 20px 12px;
-  font-size: 13px;
-  color: var(--pix-text-muted);
-}
-.auth-list {
-  display: flex;
-  flex-direction: column;
-}
-.auth-card {
-  padding: 0 18px;
-  border: 1px solid var(--pix-border);
-  border-radius: 11px !important;
-  margin-bottom: 14px;
-  box-shadow: none;
-}
-.auth-provider-row {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 16px;
-  min-height: 70px;
-  padding: 13px 0;
-  cursor: pointer;
-  flex-wrap: wrap;
-}
-.auth-provider-info,
-.auth-status-info {
-  display: flex;
-  gap: 8px;
-  align-items: center;
-  flex-wrap: wrap;
-  min-width: 0;
-}
-.auth-provider-name {
-  font-size: 14px;
-  font-weight: 600;
-  overflow-wrap: anywhere;
-}
-.auth-provider-label,
-.auth-source,
-.auth-custom-hint {
-  font-size: 12px;
-  color: var(--pix-text-muted);
-}
-.auth-custom-hint {
-  color: var(--pix-accent);
-}
-.auth-status-text {
-  font-size: 13px;
-}
-.auth-edit-row {
-  border-top: 1px solid var(--pix-border-light);
-  padding: 14px 0;
-}
-.auth-btn-group {
-  display: flex;
-  justify-content: flex-end;
-  gap: 8px;
-}
-.auth-notice {
-  padding: 20px;
-  background: var(--pix-bg-code);
-  border: 1px solid var(--pix-border);
-  border-radius: 11px;
-  font-size: 14px;
-}
-.update-section {
-  padding: 16px 0;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-.setting-subheader {
-  display: none;
-}
-.update-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 12px;
-}
-.update-status {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 13px;
-  overflow-wrap: anywhere;
-}
-.update-status.success {
-  color: var(--pix-success);
-}
-.update-status.error {
-  color: var(--pix-error);
-}
-.advanced-info {
-  padding: 8px 0;
-}
-.info-row {
-  display: flex;
-  justify-content: space-between;
-  gap: 16px;
-  padding: 12px 0;
-  font-size: 13px;
-}
-.info-row + .info-row {
+  padding: 12px max(var(--pad), (100% - 970px) / 2 + var(--pad));
   border-top: 1px solid var(--pix-border-light);
 }
-.info-row code {
-  text-align: right;
-  overflow-wrap: anywhere;
-  min-width: 0;
-}
-.settings-content :deep(.v-field__outline) {
-  color: var(--pix-border) !important;
-}
-.settings-content :deep(.v-label) {
-  color: var(--pix-text-primary) !important;
-}
-.settings-content :deep(.v-messages) {
-  color: #747b87 !important;
-}
-.settings-content :deep(.v-messages__message) {
-  line-height: 1.6;
-}
-.settings-content :deep(.v-input--error .v-messages) {
-  color: var(--pix-error) !important;
-}
-.settings-content :deep(.text-medium-emphasis) {
-  color: var(--pix-text-secondary) !important;
-}
-.settings-content :deep(.section-panel > .d-flex) {
-  flex-wrap: wrap;
-  gap: 16px;
-  align-items: flex-start !important;
-}
-.settings-content :deep(.section-panel > .d-flex > div:first-child) {
-  flex: 1;
-  min-width: 200px;
-}
-.mb-3 {
-  margin-bottom: 12px;
-}
-.mb-4 {
-  margin-bottom: 20px;
-}
-.navigation-backdrop {
-  display: none;
-}
-@media (min-width: 1700px) {
-  .settings-content {
-    max-width: 1160px;
-  }
-}
-@media (max-width: 1100px) {
-  .settings-sidebar {
-    width: 230px;
-    flex-basis: 230px;
-  }
-  .settings-content {
-    padding: 28px;
-  }
-  .settings-topbar {
-    --pix-titlebar-padding: 28px;
-  }
-  .settings-actions {
-    padding-left: 28px;
-    padding-right: 28px;
-  }
-}
+.settings-page :deep(.v-btn) { font-size: 15px; min-height: 44px; border-radius: 10px; letter-spacing: 0; }
+.settings-actions .v-btn { padding: 0 25px; font-size: 16px; }
+.save-feedback, .load-notice, .empty-search, .auth-notice { color: var(--pix-text-muted); font-size: 15px; overflow-wrap: anywhere; }
+.save-feedback.error { color: var(--pix-error); }
+.inline-retry { margin-left: 12px; color: var(--pix-accent); font-size: 16px; }
+.empty-search { padding: 20px 12px; }
+.auth-card { padding: 0 18px; background: white; border: 1px solid var(--pix-border-light); border-radius: 13px !important; }
+.auth-card:hover { border-color: #afc8b9; }
+.auth-provider-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; min-height: 62px; padding: 12px 0; cursor: pointer; flex-wrap: wrap; }
+.auth-provider-info, .auth-status-info { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; overflow-wrap: anywhere; }
+.auth-provider-name { font-size: 17px; font-weight: 600; }
+.auth-provider-label, .auth-source, .auth-custom-hint { font-size: 14px; color: var(--pix-text-muted); }
+.auth-custom-hint { color: var(--pix-accent); }
+.auth-edit-row { border-top: 1px solid var(--pix-border-light); padding: 14px 0; }
+.auth-btn-group { display: flex; justify-content: flex-end; gap: 8px; }
+.mb-3 { margin-bottom: 10px; }
+.mb-4 { margin-bottom: 20px; }
+.navigation-backdrop { display: none; }
 @media (max-width: 760px) {
-  .settings-sidebar {
-    width: 205px;
-    flex-basis: 205px;
-  }
-  .sidebar-brand {
-    padding: 0 16px;
-  }
-  .settings-content {
-    padding: 24px 20px;
-  }
-  .settings-topbar {
-    --pix-titlebar-padding: 20px;
-  }
-  .settings-actions {
-    padding-left: 20px;
-    padding-right: 20px;
-  }
-}
-@media (max-width: 560px) {
-  .settings-sidebar {
-    display: none;
-    position: absolute;
-    inset: 0 auto 0 0;
-    width: 250px;
-    z-index: 21;
-    box-shadow: var(--pix-shadow-lg);
-  }
-  .settings-sidebar.open {
-    display: flex;
-  }
-  .navigation-backdrop {
-    display: block;
-    position: absolute;
-    inset: 0;
-    background: #20273740;
-    z-index: 20;
-  }
-  .settings-mobile-menu {
-    display: inline-flex;
-  }
-  .settings-canvas-back {
-    display: inline-flex;
-  }
-  .settings-topbar {
-    --pix-titlebar-padding: 14px;
-    gap: 8px;
-  }
-  .settings-content {
-    padding: 24px 16px 32px;
-  }
-  .section-title,
-  .settings-content :deep(.section-title) {
-    font-size: 24px;
-  }
-  .settings-actions {
-    padding: 12px 16px;
-  }
+  .settings-sidebar { display: none; position: absolute; inset: 0 auto 0 0; width: min(86vw, 280px); z-index: 21; }
+  .settings-sidebar.open { display: flex; }
+  .navigation-backdrop { display: block; position: absolute; inset: 0; background: #132c2455; z-index: 20; }
+  .settings-topbar { padding: 0 8px; gap: 4px; min-height: 56px; }
+  .settings-mobile-menu, .settings-canvas-back { display: inline-flex; align-items: center; justify-content: center; min-width: 44px; min-height: 44px; gap: 6px; font-size: 16px; }
+  .settings-canvas-back { margin-left: auto; order: 1; padding: 0 8px; }
+  .settings-topbar span { display: none; }
+  .settings-content { padding-block: 22px; }
+  .section-title { font-size: 24px; }
+  .settings-actions { min-height: 62px; }
+  .setup { padding: 16px; }
+  .setup button { padding-inline: 10px; margin-right: 6px; font-size: 15px; }
 }
 </style>

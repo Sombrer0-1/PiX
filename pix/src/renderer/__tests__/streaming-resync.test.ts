@@ -51,10 +51,6 @@ describe("streaming state resync", () => {
       onUserInputRequest: () => () => {},
       getBackgroundTasks: async () => [],
       stopBackgroundTask: async () => ({ found: false }),
-      mcpGetServers: async () => [],
-      mcpGetConfig: async () => ({ configPaths: [], errors: [] }),
-      mcpListResources: async () => [],
-      mcpReadResource: async () => ({ server: "", contents: [] }),
       setGuiSettings: async () => ({ success: true }),
       getExecutionEnvironment: async () => null,
     };
@@ -98,10 +94,6 @@ describe("streaming state resync", () => {
       onUserInputRequest: () => () => {},
       getBackgroundTasks: async () => [],
       stopBackgroundTask: async () => ({ found: false }),
-      mcpGetServers: async () => [],
-      mcpGetConfig: async () => ({ configPaths: [], errors: [] }),
-      mcpListResources: async () => [],
-      mcpReadResource: async () => ({ server: "", contents: [] }),
       setGuiSettings: async () => ({ success: true }),
       getExecutionEnvironment: async () => null,
     };

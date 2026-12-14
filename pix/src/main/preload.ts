@@ -11,10 +11,6 @@ import type {
   BtwAskResult,
   ExecutionEnvironmentInfo,
   GuiSettings,
-  McpConfigInfo,
-  McpResourceContent,
-  McpResourceInfo,
-  McpServerInfo,
   PixCommandResult,
   PlanCommand,
   PlanEvent,
@@ -78,11 +74,6 @@ export interface PixApi {
   stopBackgroundTask: (taskId: string) => Promise<{ found: boolean }>;
 
   deleteSession: (sessionPath: string) => Promise<{ success: boolean; error?: string }>;
-
-  mcpGetServers: () => Promise<McpServerInfo[]>;
-  mcpGetConfig: () => Promise<McpConfigInfo>;
-  mcpListResources: (serverName?: string) => Promise<McpResourceInfo[]>;
-  mcpReadResource: (serverName: string | undefined, uri: string) => Promise<McpResourceContent>;
 
   checkForUpdates: () => Promise<{
     success: boolean;

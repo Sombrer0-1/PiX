@@ -1,230 +1,357 @@
 /**
- * Browser PixApi bridge: HTTP invoke + WebSocket events.
- * Installed as window.pixApi before the Vue app mounts.
+ * PiX Lite 浏览器传输。相对地址，Cookie 会话。
+ * 不安装 window.pixApi，不把令牌或密钥写入 URL、日志、localStorage 或草稿。
  */
 
-import type { PixApi } from "../../main/preload";
+import {
+  ERROR_CODES,
+  WEB_API,
+  WEB_LIMITS,
+  type CommandData,
+  type ErrorCode,
+  type FileRef,
+  type HistoryPage,
+  type SessionPage,
+  type SettingsCommand,
+  type SettingsData,
+  type WebClient,
+  type WebCommand,
+  type WebFailure,
+  type WebFrame,
+  type WebState,
+  type WebSuccess,
+} from "@shared/web-api";
 
-type IpcResponse = { success: boolean; data?: unknown; error?: string };
+export class WebResultError extends Error {
+  readonly code: ErrorCode;
+  readonly retryable: boolean;
 
-function apiBase(): string {
-  const configured = (import.meta as any).env?.VITE_PIX_API_BASE as string | undefined;
-  if (configured) return configured.replace(/\/$/, "");
-  // Prefer same-origin (Vite proxy in dev, or backend static in prod).
-  return "";
+  constructor(code: ErrorCode, message: string, retryable: boolean) {
+    super(message);
+    this.name = "WebResultError";
+    this.code = code;
+    this.retryable = retryable;
+  }
 }
 
-function wsUrl(): string {
-  const base = apiBase();
-  if (base) {
-    const u = new URL(base);
-    u.protocol = u.protocol === "https:" ? "wss:" : "ws:";
-    u.pathname = "/ws";
-    u.search = "";
-    u.hash = "";
-    return u.toString();
+export class WebUnknownResultError extends Error {
+  readonly retryable = true;
+
+  constructor(message = "结果未知，请核对后再试。") {
+    super(message);
+    this.name = "WebUnknownResultError";
   }
-  const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-  return `${proto}//${window.location.host}/ws`;
 }
 
-async function invoke(channel: string, ...args: unknown[]): Promise<unknown> {
-  const res = await fetch(`${apiBase()}/api/ipc`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ channel, args }),
-  });
-  if (!res.ok) {
-    throw new Error(`IPC HTTP ${res.status}`);
-  }
-  const body = (await res.json()) as IpcResponse;
-  // Transport-level failure (handler threw). Handler-returned {success:false}
-  // still arrives as body.success === true with data holding that object.
-  if (!body.success) {
-    throw new Error(body.error || "IPC invoke failed");
-  }
-  return body.data;
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
 }
 
-async function invokeResult<T = unknown>(channel: string, ...args: unknown[]): Promise<T> {
-  return (await invoke(channel, ...args)) as T;
+function isAbortError(err: unknown): boolean {
+  return err instanceof Error && err.name === "AbortError";
 }
 
-type Listener = (...args: unknown[]) => void;
+function isErrorCode(value: string): value is ErrorCode {
+  return (ERROR_CODES as readonly string[]).includes(value);
+}
 
-class EventBus {
-  private listeners = new Map<string, Set<Listener>>();
-  private ws: WebSocket | null = null;
-  private reconnectTimer: number | null = null;
-  private intentionalClose = false;
+function isFailure(value: unknown): value is WebFailure {
+  if (!isRecord(value) || value.success !== false) return false;
+  return typeof value.code === "string" && isErrorCode(value.code) && typeof value.error === "string" && typeof value.retryable === "boolean";
+}
 
-  start(): void {
-    this.intentionalClose = false;
-    this.connect();
+function isSuccess(value: unknown): value is WebSuccess<unknown> {
+  return isRecord(value) && value.success === true && "data" in value;
+}
+
+function isWebFrame(value: unknown): value is WebFrame {
+  if (!isRecord(value) || typeof value.bootId !== "string" || typeof value.seq !== "number") return false;
+  if (value.type === "ready") return true;
+  if (value.type === "refresh") return typeof value.sessionId === "string";
+  if (value.type === "run") return typeof value.sessionId === "string" && isRecord(value.run) && typeof value.run.id === "string";
+  return false;
+}
+
+function socketUrl(): string {
+  const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+  return `${protocol}//${window.location.host}${WEB_API.ws}`;
+}
+
+function withQuery(path: string, query: Record<string, string | undefined>): string {
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(query)) {
+    if (value !== undefined) params.set(key, value);
   }
+  const text = params.toString();
+  return text ? `${path}?${text}` : path;
+}
 
-  stop(): void {
-    this.intentionalClose = true;
-    if (this.reconnectTimer != null) {
-      window.clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
-    this.ws?.close();
-    this.ws = null;
-  }
-
-  private connect(): void {
+function fileNameFromDisposition(header: string | null, fallback: string): string {
+  const star = header?.match(/filename\*\s*=\s*(?:UTF-8''|utf-8'')([^;]+)/i);
+  const encoded = star?.[1]?.trim().replace(/^"|"$/g, "");
+  if (encoded) {
     try {
-      const ws = new WebSocket(wsUrl());
-      this.ws = ws;
-      ws.onmessage = (ev) => {
-        try {
-          const msg = JSON.parse(String(ev.data)) as { channel?: string; args?: unknown[] };
-          if (!msg.channel) return;
-          const set = this.listeners.get(msg.channel);
-          if (!set) return;
-          const args = Array.isArray(msg.args) ? msg.args : [];
-          for (const cb of [...set]) {
-            try {
-              cb(...args);
-            } catch (err) {
-              console.error("[web-bridge] listener error", err);
-            }
-          }
-        } catch (err) {
-          console.warn("[web-bridge] bad event", err);
-        }
-      };
-      ws.onclose = () => {
-        this.ws = null;
-        if (!this.intentionalClose) {
-          this.reconnectTimer = window.setTimeout(() => this.connect(), 1500);
-        }
-      };
-      ws.onerror = () => {
-        // onclose will reconnect
-      };
-    } catch (err) {
-      console.error("[web-bridge] ws connect failed", err);
-      this.reconnectTimer = window.setTimeout(() => this.connect(), 2000);
+      const base = decodeURIComponent(encoded).split(/[/\\]/).pop();
+      if (base) return base;
+    } catch {
+      /* 建议名损坏时用 FileRef.name */
+    }
+  }
+  const plain = header?.match(/filename\s*=\s*"([^"]+)"/i) ?? header?.match(/filename\s*=\s*([^;]+)/i);
+  const raw = plain?.[1]?.trim().replace(/^"|"$/g, "");
+  const base = raw?.split(/[/\\]/).pop();
+  if (base) return base;
+  return fallback.split(/[/\\]/).pop() || "download";
+}
+
+export function createWebClient(): WebClient {
+  let socket: WebSocket | null = null;
+  let timer: number | null = null;
+  let attempt = 0;
+  let stopped = true;
+  let generation = 0;
+  let onFrame: ((frame: WebFrame) => void) | null = null;
+  let onStatus: ((state: "open" | "offline" | "unauthorized") => void) | null = null;
+
+  function clearTimer(): void {
+    if (timer !== null) {
+      window.clearTimeout(timer);
+      timer = null;
     }
   }
 
-  on(channel: string, callback: Listener): () => void {
-    let set = this.listeners.get(channel);
-    if (!set) {
-      set = new Set();
-      this.listeners.set(channel, set);
+  function failUnauthorized(): void {
+    const notify = onStatus;
+    stopped = true;
+    clearTimer();
+    const current = socket;
+    socket = null;
+    generation += 1;
+    onFrame = null;
+    onStatus = null;
+    notify?.("unauthorized");
+    current?.close();
+  }
+
+  function schedule(): void {
+    clearTimer();
+    const delays = WEB_LIMITS.reconnectDelaysMs;
+    const delay = delays[Math.min(attempt, delays.length - 1)] ?? delays[delays.length - 1] ?? 15_000;
+    attempt += 1;
+    timer = window.setTimeout(() => {
+      timer = null;
+      openSocket();
+    }, delay);
+  }
+
+  function openSocket(): void {
+    if (stopped) return;
+    const gen = generation;
+    let ws: WebSocket;
+    try {
+      ws = new WebSocket(socketUrl());
+    } catch {
+      if (stopped || gen !== generation) return;
+      onStatus?.("offline");
+      schedule();
+      return;
     }
-    set.add(callback);
-    return () => {
-      set!.delete(callback);
+    socket = ws;
+    ws.onmessage = (ev: MessageEvent) => {
+      if (stopped || socket !== ws || gen !== generation) return;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(String(ev.data));
+      } catch {
+        return;
+      }
+      if (!isWebFrame(parsed)) return;
+      if (parsed.type === "ready") {
+        attempt = 0;
+        onStatus?.("open");
+      }
+      onFrame?.(parsed);
+    };
+    ws.onerror = () => {
+      /* onclose 负责重连 */
+    };
+    ws.onclose = (ev: CloseEvent) => {
+      if (socket !== ws) return;
+      socket = null;
+      if (stopped || gen !== generation) return;
+      if (ev.code === 4401) {
+        failUnauthorized();
+        return;
+      }
+      onStatus?.("offline");
+      schedule();
     };
   }
+
+  function disconnect(): void {
+    stopped = true;
+    clearTimer();
+    const current = socket;
+    socket = null;
+    generation += 1;
+    onFrame = null;
+    onStatus = null;
+    current?.close();
+  }
+
+  async function request<T>(path: string, init: RequestInit): Promise<T> {
+    let response: Response;
+    try {
+      response = await fetch(path, {
+        credentials: "same-origin",
+        cache: "no-store",
+        ...init,
+      });
+    } catch (err) {
+      if (isAbortError(err)) throw err;
+      throw new WebUnknownResultError();
+    }
+    if (response.status === 401) failUnauthorized();
+    let text: string;
+    try {
+      text = await response.text();
+    } catch (err) {
+      if (isAbortError(err)) throw err;
+      throw new WebUnknownResultError();
+    }
+    let body: unknown;
+    try {
+      body = text ? JSON.parse(text) as unknown : null;
+    } catch {
+      if (response.status === 401) throw new WebResultError("UNAUTHENTICATED", "登录已失效", false);
+      throw new WebUnknownResultError();
+    }
+    if (isFailure(body)) {
+      if (body.code === "UNAUTHENTICATED") failUnauthorized();
+      throw new WebResultError(body.code, body.error, body.retryable);
+    }
+    if (isSuccess(body)) return body.data as T;
+    if (response.status === 401) throw new WebResultError("UNAUTHENTICATED", "登录已失效", false);
+    throw new WebUnknownResultError();
+  }
+
+  return {
+    login(token: string): Promise<{ expiresAt: string }> {
+      return request(WEB_API.login, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token }),
+      });
+    },
+    logout(): Promise<void> {
+      return request(WEB_API.logout, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+    },
+    state(signal?: AbortSignal): Promise<WebState> {
+      return request(WEB_API.state, { method: "GET", signal });
+    },
+    sessions(before?: string): Promise<SessionPage> {
+      return request(withQuery(WEB_API.sessions, { before }), { method: "GET" });
+    },
+    history(sessionId: string, before: string): Promise<HistoryPage> {
+      return request(withQuery(WEB_API.history, { sessionId, before }), { method: "GET" });
+    },
+    command<C extends WebCommand>(value: C): Promise<CommandData<C>> {
+      return request(WEB_API.command, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(value),
+      });
+    },
+    settings<C extends SettingsCommand>(value: C): Promise<SettingsData<C>> {
+      return request(WEB_API.settings, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(value),
+      });
+    },
+    upload(sessionId: string, file: File, signal: AbortSignal): Promise<FileRef> {
+      return request(withQuery(WEB_API.files, { sessionId }), {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/octet-stream",
+          "X-Pix-Name": encodeURIComponent(file.name),
+        },
+        body: file,
+        signal,
+      });
+    },
+    async download(sessionId: string, file: FileRef, signal: AbortSignal): Promise<void> {
+      let response: Response;
+      try {
+        response = await fetch(`${WEB_API.files}/${encodeURIComponent(sessionId)}/${encodeURIComponent(file.id)}`, {
+          method: "GET",
+          credentials: "same-origin",
+          cache: "no-store",
+          signal,
+        });
+      } catch (err) {
+        if (isAbortError(err)) throw err;
+        throw new WebUnknownResultError();
+      }
+      const type = response.headers.get("content-type") ?? "";
+      if (response.status === 401) failUnauthorized();
+      if (!response.ok || /application\/json/i.test(type)) {
+        await requestFromResponse(response);
+      }
+      if (/text\/html/i.test(type)) throw new WebUnknownResultError();
+      const declared = Number(response.headers.get("content-length") ?? "0");
+      if (declared > WEB_LIMITS.publishBytes) {
+        throw new WebResultError("TOO_LARGE", "文件超过可下载大小。", false);
+      }
+      const blob = await response.blob();
+      if (blob.size > WEB_LIMITS.publishBytes) {
+        throw new WebResultError("TOO_LARGE", "文件超过可下载大小。", false);
+      }
+      const name = fileNameFromDisposition(response.headers.get("content-disposition"), file.name);
+      const url = URL.createObjectURL(blob);
+      try {
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = name;
+        document.body.append(link);
+        link.click();
+        link.remove();
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    },
+    connect(frameListener, statusListener): () => void {
+      disconnect();
+      stopped = false;
+      attempt = 0;
+      onFrame = frameListener;
+      onStatus = statusListener;
+      openSocket();
+      return disconnect;
+    },
+  };
+
+  async function requestFromResponse(response: Response): Promise<never> {
+    let text = "";
+    try {
+      text = await response.text();
+    } catch (err) {
+      if (isAbortError(err)) throw err;
+      throw new WebUnknownResultError();
+    }
+    let body: unknown;
+    try {
+      body = text ? JSON.parse(text) as unknown : null;
+    } catch {
+      throw new WebUnknownResultError();
+    }
+    if (isFailure(body)) throw new WebResultError(body.code, body.error, body.retryable);
+    throw new WebUnknownResultError();
+  }
 }
 
-async function uploadFile(file: File): Promise<string> {
-  const form = new FormData();
-  form.append("file", file, file.name);
-  const res = await fetch(`${apiBase()}/api/upload`, { method: "POST", body: form });
-  if (!res.ok) throw new Error(`Upload failed: HTTP ${res.status}`);
-  const body = (await res.json()) as { success?: boolean; path?: string; error?: string };
-  if (!body.success || !body.path) throw new Error(body.error || "Upload failed");
-  return body.path;
-}
-
-export function installWebPixApi(): PixApi {
-  const bus = new EventBus();
-  bus.start();
-
-  const pathCache = new WeakMap<File, string>();
-
-  const api = {
-    selectProject: () => invokeResult<string | null>("select-project"),
-    selectSessionFile: () => invokeResult<string | null>("select-session-file"),
-    selectChatFiles: () => invokeResult<string[]>("select-chat-files"),
-    getPathForFile: (file: File) => {
-      const cached = pathCache.get(file);
-      if (cached) return cached;
-      // Synchronous API in Electron; in browser we return "" and callers that
-      // need a path should use upload via selectChatFiles / drag handlers that
-      // call uploadAttachment. CenterPanel drag uses getPathForFile — we patch
-      // a best-effort sync cache filled by uploadAttachment.
-      return "";
-    },
-    uploadAttachment: async (file: File) => {
-      const path = await uploadFile(file);
-      pathCache.set(file, path);
-      return path;
-    },
-
-    openExternal: (url: string) => {
-      void invoke("open-external", url);
-    },
-
-    startPi: (location) => invokeResult("start-pi", location),
-    stopPi: () => invokeResult("stop-pi"),
-    resolveProjectLocation: (input) => invokeResult("resolve-project-location", input),
-    getExecutionEnvironment: () => invokeResult("get-execution-environment"),
-
-    sendCommand: <T = unknown>(command: unknown) => invokeResult<{ success: boolean; data?: T; error?: string }>("rpc-command", command).then((r) => {
-      // rpc-command handler already returns {success, data, error}
-      if (r && typeof r === "object" && "success" in (r as object)) return r as { success: boolean; data?: T; error?: string };
-      return { success: true, data: r as T };
-    }).catch((err) => ({ success: false, error: err instanceof Error ? err.message : String(err) })),
-    sendCommandAsync: (command) => invokeResult("rpc-command-async", command),
-
-    getSettings: () => invokeResult("get-settings"),
-    setSettings: (settings) => invokeResult("set-settings", settings),
-
-    detectPi: () => invokeResult("detect-pi"),
-    getPiStderr: () => invokeResult("get-pi-stderr"),
-    isPiRunning: () => invokeResult("is-pi-running"),
-
-    onPiEvent: (cb) => bus.on("pi-event", cb as Listener),
-    onPiResponse: (cb) => bus.on("pi-response", cb as Listener),
-    onPiExit: (cb) => bus.on("pi-exit", cb as Listener),
-    onPiError: (cb) => bus.on("pi-error", cb as Listener),
-    onPiReady: (cb) => bus.on("pi-ready", cb as Listener),
-    onUserInputRequest: (cb) => bus.on("user-input-request", cb as Listener),
-    onUserInputDismissed: (cb) => bus.on("user-input-dismissed", cb as Listener),
-    getPendingUserInputRequest: () => invokeResult("get-pending-user-input-request"),
-
-    onSessionsState: (cb) => bus.on("pi-sessions-state", cb as Listener),
-    getSessionsState: () => invokeResult("get-sessions-state"),
-
-    listSessions: (location) => invokeResult("list-sessions", location),
-
-    windowMinimize: async () => {},
-    windowMaximize: async () => {},
-    windowClose: async () => {},
-    windowIsMaximized: async () => false,
-    onWindowMaximizeChange: () => () => {},
-
-    getBackgroundTasks: () => invokeResult("get-background-tasks"),
-    stopBackgroundTask: (taskId) => invokeResult("stop-background-task", taskId),
-
-    deleteSession: (sessionPath) => invokeResult("delete-session", sessionPath),
-
-    mcpGetServers: () => invokeResult("mcp-get-servers"),
-    mcpGetConfig: () => invokeResult("mcp-get-config"),
-    mcpListResources: (serverName?) => invokeResult("mcp-list-resources", serverName),
-    mcpReadResource: (serverName, uri) => invokeResult("mcp-read-resource", serverName, uri),
-
-    checkForUpdates: async () => ({ success: true, hasUpdate: false }),
-    downloadUpdate: async () => ({ success: false, error: "网页版不支持自动更新" }),
-    installUpdate: () => {},
-
-    sendPlanCommand: (command) => invokeResult("plan-command", command),
-    onPlanEvent: (cb) => bus.on("plan-event", cb as Listener),
-
-    sendTodoCommand: (command) => invokeResult("todo-command", command),
-    onTodoEvent: (cb) => bus.on("todo-event", cb as Listener),
-    btwAsk: (question) => invokeResult("btw-ask", question),
-    btwCancel: () => { void invoke("btw-cancel"); },
-  } as PixApi & { uploadAttachment: (file: File) => Promise<string> };
-
-  (window as any).pixApi = api;
-  (window as any).__pixWebBridge = { bus, apiBase: apiBase() };
-  return api;
-}
+export const webClient = createWebClient();

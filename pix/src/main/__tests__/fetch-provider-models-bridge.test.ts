@@ -183,6 +183,57 @@ await run("auth.json !cmd credential is refused, never executed", async () => {
 	);
 });
 
+await run("changed base URL does not reuse a stored key", async () => {
+	const captured = stubFetch();
+	const result = await probe({
+		baseUrl: "https://other.example.com/v1",
+		api: "openai-completions",
+		providerName: "relay",
+	});
+	assertEqual(result.success, false, "probe refused to reuse the stored key");
+	assertEqual(captured.length, 0, "no request went out with the old key");
+	if (!result.success) {
+		assert(result.error.includes("地址"), `error asks for a new key: ${result.error}`);
+		assert(!result.error.includes("sk-auth-json"), "auth.json key absent");
+		assert(!result.error.includes("sk-models-json"), "models.json key absent");
+	}
+
+	const typed = stubFetch();
+	const withForm = await probe({
+		baseUrl: "https://other.example.com/v1",
+		api: "openai-completions",
+		apiKey: "sk-retyped",
+		providerName: "relay",
+	});
+	assertEqual(withForm.success, true, "a newly typed key is sent to the new address");
+	assertEqual(typed[0]?.authorization, "Bearer sk-retyped", "form key used instead of the stored key");
+});
+
+await run("probe error does not leak the key, headers, or response body", async () => {
+	const secret = "sk-bridge-leak";
+	const captured: string[] = [];
+	globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+		const headers = (init?.headers as Record<string, string> | undefined) ?? {};
+		captured.push(headers.authorization ?? "");
+		return new Response(`secret body ${secret} authorization ${headers.authorization ?? ""}`, {
+			status: 500,
+			headers: { "x-debug": secret },
+		});
+	}) as typeof globalThis.fetch;
+	const result = await probe({
+		baseUrl: "https://relay.example.com/v1",
+		api: "openai-completions",
+		apiKey: secret,
+	});
+	assertEqual(result.success, false, "probe failed");
+	if (!result.success) {
+		assert(result.error.includes("HTTP 500"), `status is visible: ${result.error}`);
+		assert(!result.error.includes(secret), "key absent from the bridge error");
+		assert(!result.error.includes("secret body"), "response body absent");
+		assert(!result.error.includes("x-debug"), "response header absent");
+	}
+});
+
 await run("auth.json $ENV template resolves through the probe resolver", async () => {
 	process.env.PIX_BRIDGE_AUTH_KEY = "sk-auth-env";
 	try {

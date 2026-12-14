@@ -9,36 +9,25 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { flushPromises, mount, type VueWrapper } from "@vue/test-utils";
-import { createPinia, setActivePinia } from "pinia";
-import { ref } from "vue";
+import { createPinia, setActivePinia, type Pinia } from "pinia";
 import { components as vuetifyComponents, createVuetify, directives as vuetifyDirectives } from "vuetify/dist/vuetify.js";
 import type { CustomProviderConfig } from "@shared/custom-providers";
 import CustomProviders from "../components/settings/CustomProviders.vue";
+import { useSettingsStore } from "../stores/settings-store";
 
-// ============================================================================
-// Mocks
-// ============================================================================
-
-const rpcMock = vi.hoisted(() => ({
-  state: {
-    isConnected: { value: true },
-  },
+const handlers = vi.hoisted(() => ({
   getCustomProviders: vi.fn(),
   setCustomProviders: vi.fn(),
   fetchProviderModels: vi.fn(),
-  refreshModels: vi.fn().mockResolvedValue(undefined),
-  getAuthStatus: vi.fn().mockResolvedValue({}),
 }));
 
-vi.mock("../composables/useWorkspaceRpc", () => ({
-  useWorkspaceRpc: () => ({
-    isConnected: rpcMock.state.isConnected,
-    getCustomProviders: rpcMock.getCustomProviders,
-    setCustomProviders: rpcMock.setCustomProviders,
-    fetchProviderModels: rpcMock.fetchProviderModels,
-    refreshModels: rpcMock.refreshModels,
-    getAuthStatus: rpcMock.getAuthStatus,
-  }),
+const webMock = vi.hoisted(() => ({
+  settings: vi.fn(),
+  state: vi.fn(),
+}));
+
+vi.mock("../utils/web-bridge", () => ({
+  webClient: webMock,
 }));
 
 // ============================================================================
@@ -51,15 +40,16 @@ const vuetify = createVuetify({
 });
 
 let wrapper: VueWrapper | undefined;
+let pinia: Pinia;
 
 function providersFixture(providers: Record<string, CustomProviderConfig>): void {
-  rpcMock.getCustomProviders.mockReset().mockResolvedValue({ providers });
+  handlers.getCustomProviders.mockReset().mockResolvedValue({ providers });
 }
 
 function mountPanel(): VueWrapper {
   wrapper = mount(CustomProviders, {
     attachTo: document.body,
-    global: { plugins: [createPinia(), vuetify] },
+    global: { plugins: [pinia, vuetify] },
   });
   return wrapper;
 }
@@ -80,8 +70,24 @@ function dialogButtons(): HTMLButtonElement[] {
 }
 
 beforeEach(() => {
-  setActivePinia(createPinia());
-  rpcMock.state.isConnected = ref(true);
+  pinia = createPinia();
+  setActivePinia(pinia);
+  webMock.state.mockResolvedValue({ runs: [], session: { sessionId: "session-1" } });
+  webMock.settings.mockImplementation(async (command: { type: string; providers?: unknown }) => {
+    if (command.type === "get_custom_providers") return handlers.getCustomProviders();
+    if (command.type === "set_custom_providers") return handlers.setCustomProviders(command.providers);
+    if (command.type === "fetch_provider_models") return handlers.fetchProviderModels(command);
+    if (command.type === "get_auth_status") return {};
+    if (command.type === "get_preferences") {
+      return {
+        defaultProvider: null, defaultModel: null, defaultThinkingLevel: "xhigh", defaultAcp: false,
+        takeHerEyes: { enabled: false }, executionMode: "approval", compactEnabled: true, retryEnabled: true,
+        autoResizeImages: true, blockImages: false, enabledModels: null, transport: "auto",
+      };
+    }
+    if (command.type === "get_available_models") return { models: [] };
+    return null;
+  });
   // happy-dom 没有 visualViewport；VOverlay（v-dialog/v-tooltip）的 connected 策略会读它。
   vi.stubGlobal("visualViewport", {
     addEventListener: () => {},
@@ -117,7 +123,7 @@ describe("CustomProviders 从 API 获取模型", () => {
     const btn = findFetchButton();
     expect(btn, "fetch button rendered").toBeTruthy();
     expect(btn!.attributes("disabled")).toBeDefined();
-    expect(rpcMock.fetchProviderModels).not.toHaveBeenCalled();
+    expect(handlers.fetchProviderModels).not.toHaveBeenCalled();
     void panel;
   });
 
@@ -131,8 +137,7 @@ describe("CustomProviders 从 API 获取模型", () => {
         models: [{ id: "keep-me", reasoning: true, input: ["text"] }],
       },
     });
-    rpcMock.fetchProviderModels.mockResolvedValue({
-      success: true,
+    handlers.fetchProviderModels.mockResolvedValue({
       models: [
         { id: "keep-me", name: "已有人工配置" },
         { id: "new-a", name: "New A", contextWindow: 128000 },
@@ -149,13 +154,13 @@ describe("CustomProviders 从 API 获取模型", () => {
     await flushPromises();
 
     // 表单未输入密钥且已配置未改动：不带 apiKey，带 providerName 交主进程回读。
-    expect(rpcMock.fetchProviderModels).toHaveBeenCalledTimes(1);
-    expect(rpcMock.fetchProviderModels).toHaveBeenCalledWith({
+    expect(handlers.fetchProviderModels).toHaveBeenCalledTimes(1);
+    expect(handlers.fetchProviderModels).toHaveBeenCalledWith(expect.objectContaining({
       baseUrl: "https://relay.example.com/v1",
       api: "openai-completions",
       apiKey: undefined,
       providerName: "relay",
-    });
+    }));
 
     // 对话框（teleport 到 body）：3 行候选，已存在行禁勾 + 标注。
     const rows = document.querySelectorAll(".candidate-list .v-list-item");
@@ -175,7 +180,7 @@ describe("CustomProviders 从 API 获取模型", () => {
     confirm!.click();
     await flushPromises();
 
-    expect(rpcMock.setCustomProviders).not.toHaveBeenCalled();
+    expect(handlers.setCustomProviders).not.toHaveBeenCalled();
     // 草稿模型 1 个已有 + 2 个新增 = 3 行（按「模型 ID」输入框取值）。
     const modelIds = wrapper!
       .findAll(".model-block .model-id-field input")
@@ -195,7 +200,7 @@ describe("CustomProviders 从 API 获取模型", () => {
         models: [],
       },
     });
-    rpcMock.fetchProviderModels.mockResolvedValue({ success: true, models: [{ id: "only" }] });
+    handlers.fetchProviderModels.mockResolvedValue({ models: [{ id: "only" }] });
     mountPanel();
     await flushPromises();
     await expandFirstProvider();
@@ -207,22 +212,19 @@ describe("CustomProviders 从 API 获取模型", () => {
 
     await findFetchButton()!.trigger("click");
     await flushPromises();
-    expect(rpcMock.fetchProviderModels).toHaveBeenCalledWith({
+    expect(handlers.fetchProviderModels).toHaveBeenCalledWith(expect.objectContaining({
       baseUrl: "https://relay.example.com/v1",
       api: "openai-responses",
       apiKey: "sk-form-key",
       providerName: undefined,
-    });
+    }));
   });
 
   it("shows the inline error when the probe fails", async () => {
     providersFixture({
       relay: { baseUrl: "https://relay.example.com/v1", api: "openai-completions", models: [] },
     });
-    rpcMock.fetchProviderModels.mockResolvedValue({
-      success: false,
-      error: "https://relay.example.com/v1/models 返回 HTTP 401；请检查 API Key 是否有效",
-    });
+    handlers.fetchProviderModels.mockRejectedValue(new Error("https://relay.example.com/v1/models 返回 HTTP 401；请检查 API Key 是否有效"));
     mountPanel();
     await flushPromises();
     await expandFirstProvider();
@@ -239,7 +241,7 @@ describe("CustomProviders 从 API 获取模型", () => {
     providersFixture({
       relay: { baseUrl: "https://relay.example.com/v1", api: "openai-completions", models: [] },
     });
-    rpcMock.fetchProviderModels.mockResolvedValue({ success: true, models: [] });
+    handlers.fetchProviderModels.mockResolvedValue({ models: [] });
     mountPanel();
     await flushPromises();
     await expandFirstProvider();
@@ -258,7 +260,7 @@ describe("CustomProviders 从 API 获取模型", () => {
     });
     let resolveAlpha: (value: unknown) => void = () => {};
     let resolveBeta: (value: unknown) => void = () => {};
-    rpcMock.fetchProviderModels
+    handlers.fetchProviderModels
       .mockReturnValueOnce(new Promise((resolve) => { resolveAlpha = resolve; }))
       .mockReturnValueOnce(new Promise((resolve) => { resolveBeta = resolve; }));
     mountPanel();
@@ -272,9 +274,9 @@ describe("CustomProviders 从 API 获取模型", () => {
     await buttons[0]!.trigger("click");
     await buttons[1]!.trigger("click");
 
-    resolveAlpha({ success: true, models: [{ id: "from-alpha" }] });
+    resolveAlpha({ models: [{ id: "from-alpha" }] });
     await flushPromises();
-    resolveBeta({ success: true, models: [{ id: "from-beta" }] });
+    resolveBeta({ models: [{ id: "from-beta" }] });
     await flushPromises();
 
     // Dialog still shows alpha's candidates; beta got the discard error instead.
@@ -298,6 +300,41 @@ describe("CustomProviders 从 API 获取模型", () => {
 
 
 describe("CustomProviders save recovery", () => {
+  it("prevents overwriting a provider list that failed to load", async () => {
+    providersFixture({});
+    handlers.getCustomProviders.mockRejectedValueOnce(new Error("读取配置失败"));
+    const panel = mountPanel();
+    await flushPromises();
+    const save = panel.findAll("button").find((button) => button.text() === "保存全部")!;
+    expect(save.attributes("disabled")).toBeDefined();
+    expect(handlers.setCustomProviders).not.toHaveBeenCalled();
+    await panel.get(".provider-retry").trigger("click");
+    await flushPromises();
+    expect(save.attributes("disabled")).toBeUndefined();
+  });
+
+  it("sends explicit empty collections when the last header and model are removed", async () => {
+    providersFixture({
+      relay: {
+        api: "openai-completions",
+        baseUrl: "https://relay.example.com/v1",
+        headers: { Authorization: "__PIX_KEY_MASKED__" },
+        models: [{ id: "old" }],
+      },
+    });
+    handlers.setCustomProviders.mockResolvedValueOnce({ sessionActive: true });
+    const panel = mountPanel();
+    await flushPromises();
+    await expandFirstProvider();
+    await panel.get('[aria-label="删除 Header"]').trigger("click");
+    await panel.get('[aria-label="删除模型"]').trigger("click");
+    await panel.findAll("button").find((button) => button.text() === "保存全部")!.trigger("click");
+    await flushPromises();
+    expect(handlers.setCustomProviders).toHaveBeenCalledWith({
+      relay: expect.objectContaining({ headers: {}, models: [] }),
+    });
+  });
+
   it("keeps a pending deletion blocked during reload and rejects its stale target afterwards", async () => {
     const beta: CustomProviderConfig = { baseUrl: 'https://beta.example.com/v1', api: 'openai-completions', models: [] };
     providersFixture({ alpha: { ...beta }, beta });
@@ -306,31 +343,32 @@ describe("CustomProviders save recovery", () => {
     await expandFirstProvider();
     await panel.findAll('button').find(button => button.text() === '删除')!.trigger('click');
     await flushPromises();
-    rpcMock.state.isConnected.value = false;
+    const store = useSettingsStore();
+    store.connected = false;
     await flushPromises();
     let finishLoad!: (value: { providers: Record<string, CustomProviderConfig> }) => void;
-    rpcMock.getCustomProviders.mockReturnValueOnce(new Promise(resolve => { finishLoad = resolve; }));
-    rpcMock.state.isConnected.value = true;
+    handlers.getCustomProviders.mockReturnValueOnce(new Promise(resolve => { finishLoad = resolve; }));
+    store.connected = true;
     await flushPromises();
     const confirm = dialogButtons().find(button => button.textContent?.trim() === '确认删除')!;
     expect(confirm.disabled).toBe(true);
     confirm.click();
     expect(panel.findAll('.provider-card')).toHaveLength(2);
-    expect(rpcMock.setCustomProviders).not.toHaveBeenCalled();
+    expect(handlers.setCustomProviders).not.toHaveBeenCalled();
     finishLoad({ providers: { beta } });
     await flushPromises();
     confirm.click();
     await flushPromises();
     expect(panel.findAll('.provider-card')).toHaveLength(1);
     expect(panel.get('.provider-name').text()).toBe('beta');
-    expect(rpcMock.setCustomProviders).not.toHaveBeenCalled();
+    expect(handlers.setCustomProviders).not.toHaveBeenCalled();
     expect(panel.text()).toContain('请重新选择要删除的 Provider');
   });
 
   it("locks deletion and editing while a provider write is pending", async () => {
     providersFixture({ relay: { baseUrl: 'https://relay.example.com/v1', api: 'openai-completions', models: [] } });
-    let finishSave!: (value: { success: boolean }) => void;
-    rpcMock.setCustomProviders.mockReturnValueOnce(new Promise(resolve => { finishSave = resolve; }));
+    let finishSave!: (value: { sessionActive: boolean }) => void;
+    handlers.setCustomProviders.mockReturnValueOnce(new Promise(resolve => { finishSave = resolve; }));
     const panel = mountPanel();
     await flushPromises();
     await expandFirstProvider();
@@ -342,14 +380,14 @@ describe("CustomProviders save recovery", () => {
     await deleteButton.trigger('click');
     expect(panel.findAll('.provider-card')).toHaveLength(1);
     expect(document.body.textContent).not.toContain('确认删除');
-    finishSave({ success: true });
+    finishSave({ sessionActive: true });
     await flushPromises();
     expect(deleteButton.attributes('disabled')).toBeUndefined();
   });
 
   it("preserves opened cards, model details and advanced options after saving", async () => {
     providersFixture({ relay: { baseUrl: 'https://relay.example.com/v1', api: 'openai-completions', models: [{ id: 'model', input: ['text'], reasoning: true }] } });
-    rpcMock.setCustomProviders.mockResolvedValue({ success: true });
+    handlers.setCustomProviders.mockResolvedValue({ sessionActive: true });
     const panel = mountPanel();
     await flushPromises();
     await expandFirstProvider();
@@ -382,7 +420,7 @@ describe("CustomProviders save recovery", () => {
 
   it("retains the edited provider after the write is rejected", async () => {
     providersFixture({ relay: { baseUrl: "https://relay.example.com/v1", api: "openai-completions", models: [{ id: "model", input: ["text"], reasoning: false }] } });
-    rpcMock.setCustomProviders.mockResolvedValue({ success: false, error: "配置写入失败" });
+    handlers.setCustomProviders.mockRejectedValue(new Error("配置写入失败"));
     const panel = mountPanel();
     await flushPromises();
     await expandFirstProvider();
@@ -399,7 +437,7 @@ describe("CustomProviders save recovery", () => {
       alpha: { baseUrl: "https://alpha.example.com/v1", api: "openai-completions", models: [{ id: "alpha", input: ["text"], reasoning: false }] },
       beta: { baseUrl: "https://beta.example.com/v1", api: "openai-completions", models: [{ id: "beta", input: ["text"], reasoning: false }] },
     });
-    rpcMock.setCustomProviders.mockResolvedValue({ success: false, error: "配置写入失败" });
+    handlers.setCustomProviders.mockRejectedValue(new Error("配置写入失败"));
     const panel = mountPanel();
     await flushPromises();
     await panel.findAll('.provider-header')[1].trigger('click');

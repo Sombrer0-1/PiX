@@ -1,890 +1,457 @@
 /**
- * IPC Handlers
- *
- * Bridges between renderer and main process.
- * Registers all ipcMain handlers for session control, settings, and file dialogs.
- *
- * v2: Uses SessionBridge for direct AgentSession integration (no RPC subprocess).
+ * 网页设置分发。
+ * 不再注册窗口、MCP、文件对话框或任意远程 channel。
  */
 
-import { createReadStream, existsSync, readFileSync, rmSync } from "fs";
-import { createInterface } from "readline";
-import { isAbsolute, join, relative, resolve } from "path";
-import { getAgentDir, type AgentSessionEvent } from "@earendil-works/pi-coding-agent";
-import { selectChatFiles, selectProjectDirectory, selectSessionFile } from "./file-dialogs.js";
-import {
-  ipcMain,
-  openExternal,
-  openPath,
-  type IpcInvokeEvent,
-  type WindowLike,
-} from "./host.js";
-import { resolveProjectLocation } from "@earendil-works/pix-runtime/execution-context.js";
-import { MessageUpdateCoalescer } from "./message-update-coalescer.js";
-import type { SessionBridge } from "./session-bridge.js";
-import type { SettingsStore } from "./settings-store.js";
+import { existsSync, readFileSync } from "fs";
+import { join } from "path";
+import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import type { CustomProviderConfig } from "../shared/custom-providers.js";
+import type { RpcSessionState, ThinkingLevel } from "../shared/types.js";
 import type {
-  GuiSettings,
-  ProjectInfo,
-  ProjectLocation,
-  ProjectLocationInput,
-  RpcCommand,
-  ThinkingLevel,
-} from "../shared/types.js";
-import { registerBtwIpcHandlers } from "./ipc-btw-adapters.js";
-import {
-  registerPlanIpcHandlers,
-  resyncPlanEventForwarding,
-  subscribePlanEventForwarding,
-} from "./ipc-plan-adapters.js";
-import {
-  registerTodoIpcHandlers,
-  resyncTodoEventForwarding,
-  subscribeTodoEventForwarding,
-} from "./ipc-todo-adapters.js";
+  ModelInfo,
+  Preferences,
+  SettingsCommand,
+  SettingsData,
+  WebSession,
+} from "../shared/web-api.js";
+import type { SettingsApi, WebPreferencesPort } from "./web-contracts.js";
+import { WebFault } from "./web-contracts.js";
+import type { WindowLike } from "./host.js";
+import type { SessionBridge } from "./session-bridge.js";
+import type { SettingsStore, WebGuiChanges } from "./settings-store.js";
 
-let handlersRegistered = false;
-let eventForwardingSetup = false;
-let eventForwardingUnsubscribes: Array<() => void> = [];
-let currentWindow: WindowLike | null = null;
-let detachWindowStateListeners: (() => void) | null = null;
+const THINKING_LEVELS = new Set<ThinkingLevel>(["off", "minimal", "low", "medium", "high", "xhigh"]);
+const EXECUTION_MODES = new Set<Preferences["executionMode"]>(["approval", "unattended", "read-only"]);
+const TRANSPORTS = new Set<Preferences["transport"]>(["auto", "sse", "websocket"]);
+const PROVIDER_APIS = new Set(["anthropic-messages", "openai-completions", "openai-responses", "google-generative-ai"]);
 
-const SETTING_KEYS = new Set([
-  "piPath",
-  "theme",
-  "recentProjects",
+const SDK_FIELDS = [
+  "executionMode",
+  "compactEnabled",
+  "retryEnabled",
+  "autoResizeImages",
+  "blockImages",
+  "enabledModels",
+  "transport",
+] as const;
+
+const GUI_FIELDS = [
   "defaultProvider",
   "defaultModel",
   "defaultThinkingLevel",
-  "takeHerEyes",
-  "planModel",
-  "planThinkingLevel",
-  "enableProductAnalytics",
   "defaultAcp",
-]);
-
-const THINKING_LEVELS = new Set<ThinkingLevel>(["off", "minimal", "low", "medium", "high", "xhigh"]);
-
-function isThinkingLevel(value: unknown): value is ThinkingLevel {
-  return typeof value === "string" && THINKING_LEVELS.has(value as ThinkingLevel);
-}
-
-function isProjectInfo(value: unknown): value is ProjectInfo {
-  if (!value || typeof value !== "object") return false;
-  const project = value as Record<string, unknown>;
-  return (
-    typeof project.path === "string" &&
-    typeof project.name === "string" &&
-    typeof project.lastOpened === "number" &&
-    typeof project.sessionCount === "number"
-  );
-}
-
-function isProjectEnvironment(value: unknown): value is ProjectLocation["environment"] {
-  if (!value || typeof value !== "object") return false;
-  const env = value as Record<string, unknown>;
-  if (env.kind === "windows") return true;
-  if (env.kind === "wsl") return typeof env.distro === "string" && env.distro.length > 0;
-  return false;
-}
-
-
-
-
-/**
- * Runtime type guard for ProjectLocation received from the renderer. Structural
- * only; deeper validation (distro existence, directory probes) happens in
- * resolveProjectLocation / createProjectExecutionContext. physicalPath must be
- * non-empty because it is the sole hash/key input in the main process
- * .
- */
-function isProjectLocation(value: unknown): value is ProjectLocation {
-  if (!value || typeof value !== "object") return false;
-  const loc = value as Record<string, unknown>;
-  return (
-    typeof loc.path === "string" &&
-    typeof loc.physicalPath === "string" &&
-    loc.physicalPath.length > 0 &&
-    typeof loc.name === "string" &&
-    isProjectEnvironment(loc.environment)
-  );
-}
-
-/**
- * Runtime type guard for ProjectLocationInput received from the renderer. The
- * resolver validates distro/version/path absoluteness and returns a structured
- * error; this guard only ensures the shape is safe to hand to it.
- */
-function isProjectLocationInput(value: unknown): value is ProjectLocationInput {
-  if (!value || typeof value !== "object") return false;
-  const input = value as Record<string, unknown>;
-  if (!isProjectEnvironment(input.environment)) return false;
-  if (input.logicalPath !== undefined && typeof input.logicalPath !== "string") return false;
-  if (input.physicalPath !== undefined && typeof input.physicalPath !== "string") return false;
-  if (input.name !== undefined && typeof input.name !== "string") return false;
-  return true;
-}
-
-function sanitizeTakeHerEyes(value: unknown): GuiSettings["takeHerEyes"] | undefined {
-  if (!value || typeof value !== "object") return undefined;
-  const raw = value as Record<string, unknown>;
-  const result: GuiSettings["takeHerEyes"] = {
-    enabled: raw.enabled === true,
-  };
-  if (typeof raw.provider === "string" && raw.provider.trim()) {
-    result.provider = raw.provider;
-  }
-  if (typeof raw.modelId === "string" && raw.modelId.trim()) {
-    result.modelId = raw.modelId;
-  }
-  return result;
-}
-
-
-function sanitizeSettings(settings: Record<string, unknown>): Partial<GuiSettings> {
-  const sanitized: Partial<GuiSettings> = {};
-
-  for (const key of Object.keys(settings)) {
-    if (!SETTING_KEYS.has(key)) {
-      console.warn(`[ipc] Ignoring unknown setting key: ${key}`);
-    }
-  }
-
-  if (Object.hasOwn(settings, "piPath")) {
-    const value = settings.piPath;
-    if (value === undefined || typeof value === "string") {
-      sanitized.piPath = value;
-    }
-  }
-  if (settings.theme === "light") {
-    sanitized.theme = "light";
-  }
-  if (Array.isArray(settings.recentProjects) && settings.recentProjects.every(isProjectInfo)) {
-    sanitized.recentProjects = settings.recentProjects;
-  }
-  if (Object.hasOwn(settings, "defaultProvider")) {
-    const value = settings.defaultProvider;
-    if (value === undefined || typeof value === "string") {
-      sanitized.defaultProvider = value;
-    }
-  }
-  if (Object.hasOwn(settings, "defaultModel")) {
-    const value = settings.defaultModel;
-    if (value === undefined || typeof value === "string") {
-      sanitized.defaultModel = value;
-    }
-  }
-  if (Object.hasOwn(settings, "defaultThinkingLevel")) {
-    const value = settings.defaultThinkingLevel;
-    if (value === undefined || isThinkingLevel(value)) {
-      sanitized.defaultThinkingLevel = value;
-    }
-  }
-  if (Object.hasOwn(settings, "takeHerEyes")) {
-    const value = settings.takeHerEyes;
-    if (value === undefined) {
-      sanitized.takeHerEyes = undefined;
-    } else {
-      const cleaned = sanitizeTakeHerEyes(value);
-      if (cleaned) sanitized.takeHerEyes = cleaned;
-    }
-  }
-  if (Object.hasOwn(settings, "planModel")) {
-    const value = settings.planModel;
-    if (value === undefined) {
-      sanitized.planModel = undefined;
-    } else if (value && typeof value === "object") {
-      const raw = value as Record<string, unknown>;
-      if (typeof raw.provider === "string" && raw.provider.trim() && typeof raw.modelId === "string" && raw.modelId.trim()) {
-        sanitized.planModel = { provider: raw.provider, modelId: raw.modelId };
-      }
-    }
-  }
-  if (Object.hasOwn(settings, "planThinkingLevel")) {
-    const value = settings.planThinkingLevel;
-    if (value === undefined || isThinkingLevel(value)) {
-      sanitized.planThinkingLevel = value;
-    }
-  }
-  if (Object.hasOwn(settings, "enableProductAnalytics")) {
-    const value = settings.enableProductAnalytics;
-    if (value === undefined || typeof value === "boolean") {
-      sanitized.enableProductAnalytics = value;
-    }
-  }
-  if (Object.hasOwn(settings, "defaultAcp")) {
-    const value = settings.defaultAcp;
-    if (value === undefined || typeof value === "boolean") {
-      sanitized.defaultAcp = value;
-    }
-  }
-
-  return sanitized;
-}
-
-function getUsableWindow(win: WindowLike | null | undefined): WindowLike | null {
-  return win && !win.isDestroyed() ? win : null;
-}
-
-function getWindowFromEvent(_event: IpcInvokeEvent): WindowLike | null {
-  return getUsableWindow(currentWindow);
-}
-
-function sendWindowMaximizeChange(win: WindowLike, maximized: boolean): void {
-  if (!win.isDestroyed()) {
-    win.webContents.send("window-maximize-change", maximized);
-  }
-}
-
-function setCurrentWindow(win: WindowLike): void {
-  currentWindow = win;
-  detachWindowStateListeners?.();
-
-  const onMaximize = () => sendWindowMaximizeChange(win, true);
-	const onUnmaximize = () => sendWindowMaximizeChange(win, false);
-	const onClosed = () => {
-		if (currentWindow === win) {
-			currentWindow = null;
-			detachWindowStateListeners = null;
-		}
-	};
-
-  win.on("maximize", onMaximize);
-  win.on("unmaximize", onUnmaximize);
-  win.on("closed", onClosed);
-  detachWindowStateListeners = () => {
-    win.off("maximize", onMaximize);
-    win.off("unmaximize", onUnmaximize);
-    win.off("closed", onClosed);
-  };
-}
-
-function isPathInsideDirectory(candidatePath: string, directoryPath: string): boolean {
-  const relativePath = relative(directoryPath, candidatePath);
-  // Strictly INSIDE the directory: reject the directory itself (relativePath === "")
-  // and any path outside it or on a different drive root. Mirrors
-  // SessionBridge._assertSessionPathInNamespace, which throws on rel === "".
-  return relativePath !== "" && !relativePath.startsWith("..") && !isAbsolute(relativePath);
-}
-
-async function readSessionHeaderId(sessionPath: string): Promise<string | undefined> {
-  const rl = createInterface({
-    input: createReadStream(sessionPath, { encoding: "utf8" }),
-    crlfDelay: Infinity,
-  });
-  try {
-    for await (const line of rl) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      try {
-        const parsed = JSON.parse(trimmed) as { type?: unknown; id?: unknown };
-        if (parsed.type === "session" && typeof parsed.id === "string" && parsed.id) {
-          return parsed.id;
-        }
-      } catch {
-        return undefined;
-      }
-      return undefined;
-    }
-  } finally {
-    rl.close();
-  }
-  return undefined;
-}
+  "takeHerEyes",
+] as const;
 
 export function registerIpcHandlers(
   win: WindowLike,
   singleSessionBridge: SessionBridge,
   settingsStore: SettingsStore,
 ): void {
-  setCurrentWindow(win);
-
-  // Prevent duplicate registration (e.g. remount / reconnect)
-  if (handlersRegistered) {
-    return;
-  }
-  handlersRegistered = true;
-
-  // =========================================================================
-  // File Dialogs
-  // =========================================================================
-
-  // Native desktop dialogs were removed with Electron. The web UI asks for a
-  // server path instead of calling select-project.
-  ipcMain.handle("select-project", async () => {
-    return selectProjectDirectory();
-  });
-
-  ipcMain.handle("select-session-file", async () => {
-    return selectSessionFile();
-  });
-
-  ipcMain.handle("select-chat-files", async () => {
-    return selectChatFiles();
-  });
-
-  // =========================================================================
-  // Session Lifecycle
-  // =========================================================================
-
-  ipcMain.handle("start-pi", async (_event, location: unknown) => {
-    if (!isProjectLocation(location)) {
-      return { success: false, error: "Invalid project location." };
-    }
-    try {
-      await singleSessionBridge.start(location, settingsStore.getAll());
-      resyncPlanEventForwarding();
-      resyncTodoEventForwarding();
-      return { success: true };
-    } catch (err: unknown) {
-      return { success: false, error: err instanceof Error ? err.message : String(err) };
-    }
-  });
-
-  ipcMain.handle("stop-pi", async () => {
-    try {
-      await singleSessionBridge.dispose();
-    } catch (err) {
-      console.error("[ipc] Error during single session dispose:", err);
-    }
-    resyncPlanEventForwarding();
-    resyncTodoEventForwarding();
-    return { success: true };
-  });
-
-  // =========================================================================
-  // Project location, distro & execution environment
-  // =========================================================================
-
-  ipcMain.handle("resolve-project-location", async (_event, input: unknown) => {
-    if (!isProjectLocationInput(input)) {
-      return { success: false, error: "Invalid project location input." };
-    }
-    try {
-      const location = await resolveProjectLocation(input);
-      return { success: true, location };
-    } catch (err: unknown) {
-      return { success: false, error: err instanceof Error ? err.message : String(err) };
-    }
-  });
-
-  ipcMain.handle("get-execution-environment", () => {
-    return singleSessionBridge.getExecutionEnvironment();
-  });
-
-  // =========================================================================
-  // RPC Commands dispatched directly to SessionBridge methods.
-  // =========================================================================
-
-  ipcMain.handle("rpc-command", async (_event, command: unknown) => {
-    if (!isRpcCommand(command)) {
-      return { success: false, error: `Invalid command: ${JSON.stringify(command)}` };
-    }
-    try {
-      const result = await executeCommand(singleSessionBridge, command);
-      return { success: true, data: result };
-    } catch (err: unknown) {
-      return { success: false, error: err instanceof Error ? err.message : String(err) };
-    }
-  });
-
-  ipcMain.handle("rpc-command-async", async (_event, command: unknown) => {
-    if (!isRpcCommand(command)) {
-      console.error("[ipc] Invalid async command:", command);
-      return { success: false, error: `Invalid command: ${JSON.stringify(command)}` };
-    }
-    try {
-      await executeCommand(singleSessionBridge, command);
-      return { success: true };
-    } catch (err) {
-      console.error("[ipc] Async command error:", err);
-      return { success: false, error: err instanceof Error ? err.message : String(err) };
-    }
-  });
-
-  // =========================================================================
-  // Plan Commands (PiX 1.4.0; always routed through the singleSessionBridge
-  // PlanController, design plan §3)
-  // =========================================================================
-
-  registerPlanIpcHandlers(ipcMain, () => singleSessionBridge.getPlanController());
-
-  // =========================================================================
-  // Todo Commands (R3; always routed through the singleSessionBridge
-  // TodoController of the current solo generation)
-  // =========================================================================
-
-  registerTodoIpcHandlers(ipcMain, () => singleSessionBridge.getTodoController());
-
-  // =========================================================================
-  // Git Workdir Commands (PiX 1.5.0; read-only git status + open folder,
-  // design plan §4.3.4)
-  // =========================================================================
-
-  // git workdir panel removed in lite build
-
-  // =========================================================================
-  // Side-question (/btw) Commands (PiX 1.5.0; design plan §4.2.4)
-  // =========================================================================
-
-  registerBtwIpcHandlers(ipcMain, {
-    ask: (question) => singleSessionBridge.askSideQuestion(question),
-    cancel: () => singleSessionBridge.cancelSideQuestion(),
-  });
-
-  // =========================================================================
-  // Active user-input snapshot (remount catch-up)
-  // =========================================================================
-
-  ipcMain.handle("get-pending-user-input-request", () => {
-    return singleSessionBridge.getActiveUserInputRequest();
-  });
-
-  ipcMain.handle("get-sessions-state", () => {
-    return singleSessionBridge.getSessionsState();
-  });
-
-  // =========================================================================
-  // Session listing
-  // =========================================================================
-
-  ipcMain.handle("list-sessions", async (_event, location: unknown) => {
-    if (!isProjectLocation(location)) return [];
-    try {
-      // The bridge lists from disk and does not require an active session.
-      return await singleSessionBridge.listSessions(location);
-    } catch (err) {
-      console.error("[ipc] Error listing sessions:", err);
-      return [];
-    }
-  });
-
-  ipcMain.handle("get-settings", () => {
-    return settingsStore.getAll();
-  });
-
-  ipcMain.handle("set-settings", (_event, settings: unknown) => {
-    if (!settings || typeof settings !== "object" || Array.isArray(settings)) {
-      return { success: false, error: "invalid_settings" };
-    }
-    const sanitizedSettings = sanitizeSettings(settings as Record<string, unknown>);
-    settingsStore.setMany(sanitizedSettings);
-    const nextSettings = settingsStore.getAll();
-    singleSessionBridge.updateGuiSettings(nextSettings);
-    return { success: true };
-  });
-
-  // =========================================================================
-  // Pi Detection (simplified; always "found" with direct integration)
-  // =========================================================================
-
-  ipcMain.handle("detect-pi", () => {
-    return { found: true, path: "direct", note: "Using direct AgentSession integration (no external pi binary)" };
-  });
-
-  ipcMain.handle("get-pi-stderr", () => {
-    return ""; // No subprocess, no stderr
-  });
-
-  ipcMain.handle("is-pi-running", () => {
-    return singleSessionBridge.isRunning();
-  });
-
-  ipcMain.handle("get-background-tasks", () => {
-    return singleSessionBridge.getBackgroundTasks();
-  });
-
-  ipcMain.handle("stop-background-task", (_event, taskId: string) => {
-    return singleSessionBridge.stopBackgroundTask(taskId);
-  });
-
-  ipcMain.handle("mcp-get-servers", () => {
-    return singleSessionBridge.mcpGetServers();
-  });
-
-  ipcMain.handle("mcp-get-config", () => {
-    return singleSessionBridge.mcpGetConfig();
-  });
-
-  ipcMain.handle("mcp-list-resources", async (_event, serverName?: string) => {
-    return singleSessionBridge.mcpListResources(serverName);
-  });
-
-  ipcMain.handle("mcp-read-resource", async (_event, serverName: string | undefined, uri: string) => {
-    return singleSessionBridge.mcpReadResource(serverName, uri);
-  });
-
-  ipcMain.handle("download-update", async () => {
-    return { success: false, error: "Auto-update is unavailable without the desktop shell" };
-  });
-
-  ipcMain.handle("install-update", () => {
-    // no-op
-  });
-
-  // =========================================================================
-  // External Links
-  // =========================================================================
-
-  ipcMain.handle("open-external", async (_event, url: string) => {
-    try {
-      await openExternal(url);
-    } catch (err) {
-      console.error("[ipc] Failed to open external URL:", url, err);
-    }
-  });
-
-  // =========================================================================
-  // Window Controls (frameless window)
-  // =========================================================================
-
-  ipcMain.handle("window-minimize", (event) => {
-    getWindowFromEvent(event)?.minimize();
-  });
-
-  ipcMain.handle("window-maximize", (event) => {
-    const targetWin = getWindowFromEvent(event);
-    if (!targetWin) return;
-    if (targetWin.isMaximized()) {
-      targetWin.unmaximize();
-    } else {
-      targetWin.maximize();
-    }
-  });
-
-  ipcMain.handle("window-close", (event) => {
-    getWindowFromEvent(event)?.close();
-  });
-
-  ipcMain.handle("window-is-maximized", (event) => {
-    return getWindowFromEvent(event)?.isMaximized() ?? false;
-  });
-
-  // =========================================================================
-  // Session Management (delete, pin)
-  // =========================================================================
-
-  ipcMain.handle("delete-session", async (_event, sessionPath: string) => {
-    try {
-      const resolved = resolve(sessionPath);
-      const agentDir = resolve(getAgentDir());
-      const sessionDirs = [
-        resolve(join(agentDir, "sessions")),
-      ];
-      if (!sessionDirs.some((sessionDir) => isPathInsideDirectory(resolved, sessionDir))) {
-        return { success: false, error: "Invalid session path" };
-      }
-      if (existsSync(resolved)) {
-        rmSync(resolved, { recursive: true, force: true });
-      }
-      return { success: true };
-    } catch (err: unknown) {
-      return { success: false, error: err instanceof Error ? err.message : String(err) };
-    }
-  });
+  void win;
+  void singleSessionBridge;
+  void settingsStore;
 }
 
-// ===========================================================================
-// Command Dispatch
-// ===========================================================================
-
-function isRpcCommand(cmd: unknown): cmd is RpcCommand {
-  return (
-    typeof cmd === "object" &&
-    cmd !== null &&
-    "type" in cmd &&
-    typeof (cmd as Record<string, unknown>).type === "string"
-  );
-}
-
-async function executeCommand(bridge: SessionBridge, cmd: RpcCommand): Promise<unknown> {
-  switch (cmd.type) {
-    // Prompting
-    case "prompt":
-      await bridge.prompt(cmd.message, cmd.filePaths, cmd.images);
-      return null;
-    case "steer":
-      await bridge.steer(cmd.message, cmd.filePaths, cmd.images);
-      return null;
-    case "follow_up":
-      await bridge.followUp(cmd.message, cmd.filePaths, cmd.images);
-      return null;
-    case "abort":
-      await bridge.abort();
-      return null;
-    case "retry":
-      await bridge.retry();
-      return null;
-    case "abort_retry":
-      bridge.abortRetry();
-      return null;
-    case "respond_user_input":
-      bridge.respondUserInput(cmd.response);
-      return null;
-
-    // State
-    case "get_state":
-      return bridge.getState();
-
-    // Model
-    case "set_model":
-      await bridge.setModel(cmd.provider, cmd.modelId);
-      return null;
-    case "cycle_model":
-      await bridge.cycleModel(cmd.direction ?? "forward");
-      return null;
-    case "get_available_models":
-      return { models: bridge.getAvailableModels() };
-    case "get_available_thinking_levels":
-      return bridge.getAvailableThinkingLevels();
-    case "supports_thinking":
-      return bridge.supportsThinking();
-    case "set_scoped_models":
-      await bridge.setScopedModels(cmd.patterns);
-      return null;
-    case "get_scoped_models":
-      return bridge.getScopedModels();
-
-    // Thinking
-    case "set_thinking_level":
-      bridge.setThinkingLevel(cmd.level);
-      return null;
-    case "cycle_thinking_level":
-      bridge.cycleThinkingLevel();
-      return null;
-
-    // Compaction
-    case "compact":
-      await bridge.compact(cmd.customInstructions);
-      return null;
-    case "set_acp":
-      await bridge.setAcp(cmd.enabled);
-      return null;
-
-    // Session
-    case "get_session_stats":
-      return bridge.getSessionStats();
-    case "switch_session": {
-      const result = await bridge.switchSession(cmd.sessionPath);
-      // The switch replaced the PlanController instance; re-sync the
-      // plan-event forwarding so the renderer mirror converges to the new
-      // session's plan (the re-sync pushes a fresh snapshot on change).
-      resyncPlanEventForwarding();
-      resyncTodoEventForwarding();
-      return result;
-    }
-    case "fork": {
-      const result = await bridge.fork(cmd.entryId, cmd.position ?? "before", cmd.label);
-      resyncPlanEventForwarding();
-      resyncTodoEventForwarding();
-      return result;
-    }
-    case "navigate_tree": {
-      const result = await bridge.navigateTree(cmd.targetId, {
-        summarize: cmd.summarize,
-        customInstructions: cmd.customInstructions,
-        replaceInstructions: cmd.replaceInstructions,
-        label: cmd.label,
-      });
-      resyncPlanEventForwarding();
-      resyncTodoEventForwarding();
-      return result;
-    }
-    case "clone": {
-      const result = await bridge.clone();
-      resyncPlanEventForwarding();
-      resyncTodoEventForwarding();
-      return result;
-    }
-    case "get_last_assistant_text":
-      return bridge.getLastAssistantText();
-    case "set_session_name":
-      bridge.setSessionName(cmd.name);
-      return null;
-    case "get_tree":
-      return bridge.getTree();
-    case "get_user_messages_for_forking":
-      return bridge.getUserMessagesForForking();
-    case "set_steering_mode":
-      bridge.setSteeringMode(cmd.mode);
-      return null;
-    case "set_follow_up_mode":
-      bridge.setFollowUpMode(cmd.mode);
-      return null;
-
-    // Messages
-    case "get_messages":
-      return bridge.getMessages();
-
-    // Commands
-    case "get_commands":
-      return { commands: await bridge.getCommands() };
-
-    // Session management (new)
-    case "new_session": {
-      const result = await bridge.newSession(cmd.parentSession);
-      // Like switch_session/fork/clone: the new session owns a fresh
-      // PlanController, so re-sync plan-event forwarding to it.
-      resyncPlanEventForwarding();
-      resyncTodoEventForwarding();
-      return result;
-    }
-
-    // Export
-    case "export_html":
-      return { path: await bridge.exportToHtml(cmd.outputPath) };
-    case "export_jsonl":
-      return { path: await bridge.exportToJsonl(cmd.outputPath) };
-
-    // Auth
-    case "set_api_key":
-      bridge.setApiKey(cmd.provider, cmd.key);
-      return null;
-    case "remove_auth":
-      bridge.removeAuth(cmd.provider);
-      return null;
-    case "get_auth_status":
-      return bridge.getAuthStatus();
-    case "get_custom_providers":
-      return bridge.getCustomProviders();
-    case "set_custom_providers":
-      return bridge.setCustomProviders(cmd.providers);
-    case "fetch_provider_models":
-      return bridge.fetchProviderModels({
-        baseUrl: cmd.baseUrl,
-        api: cmd.api,
-        apiKey: cmd.apiKey,
-        providerName: cmd.providerName,
-      });
-
-    // Settings (full pi settings)
-    case "get_pi_settings":
-      return bridge.getPiSettings();
-    case "set_pi_setting":
-      await bridge.setPiSetting(cmd.key, cmd.value);
-      return null;
-    case "set_pi_settings":
-      await bridge.setPiSettings(cmd.entries);
-      return null;
-
-    // Resources
-    case "reload_resources":
-      await bridge.reloadResources();
-      return null;
-    case "get_themes":
-      return bridge.getThemes();
-    case "get_resource_status":
-      return bridge.getResourceStatus();
-
-    default:
-      throw new Error(`Unknown command type: ${(cmd as { type: string }).type}`);
-  }
-}
-
-// ===========================================================================
-// Event Forwarding
-// ===========================================================================
-
-
-/**
- * Set up event forwarding from SessionBridge to renderer.
- *
- * Uses a getter for the current window so that forwarding survives
- * window close/reopen cycles on macOS (where the app stays alive
- * after all windows close and `activate` creates a new window).
- */
 export function setupEventForwarding(
   getWin: () => WindowLike | null,
   singleSessionBridge: SessionBridge,
 ): void {
-  if (eventForwardingSetup) return;
-  eventForwardingSetup = true;
-
-  // Forward ordinary session events. message_update events are coalesced on a
-  // fixed 50ms window before crossing the transport boundary.
-  const piEventCoalescer = new MessageUpdateCoalescer((event) => {
-    const win = getWin();
-    if (win && !win.isDestroyed()) {
-      win.webContents.send("pi-event", event);
-    }
-  });
-  eventForwardingUnsubscribes.push(singleSessionBridge.onEvent((event) => {
-    piEventCoalescer.push(event as AgentSessionEvent);
-  }));
-  eventForwardingUnsubscribes.push(() => piEventCoalescer.dispose());
-
-  eventForwardingUnsubscribes.push(singleSessionBridge.onUserInputRequest((request) => {
-    const win = getWin();
-    if (win && !win.isDestroyed()) {
-      win.webContents.send("user-input-request", request);
-    }
-  }));
-
-  eventForwardingUnsubscribes.push(singleSessionBridge.onUserInputDismissed((event) => {
-    const win = getWin();
-    if (win && !win.isDestroyed()) {
-      win.webContents.send("user-input-dismissed", event);
-    }
-  }));
-
-  eventForwardingUnsubscribes.push(singleSessionBridge.onSessionsState((payload) => {
-    const win = getWin();
-    if (win && !win.isDestroyed()) {
-      win.webContents.send("pi-sessions-state", payload);
-    }
-  }));
-
-  eventForwardingUnsubscribes.push(singleSessionBridge.onLifecycle("ready", () => {
-    const win = getWin();
-    if (win && !win.isDestroyed()) {
-      win.webContents.send("pi-ready");
-    }
-  }));
-
-  eventForwardingUnsubscribes.push(singleSessionBridge.onLifecycle("exit", (data) => {
-    const win = getWin();
-    if (win && !win.isDestroyed()) {
-      win.webContents.send("pi-exit", data);
-    }
-  }));
-
-  eventForwardingUnsubscribes.push(singleSessionBridge.onLifecycle("error", (err) => {
-    const win = getWin();
-    if (win && !win.isDestroyed()) {
-      win.webContents.send("pi-error", { message: err.message ?? String(err) });
-    }
-  }));
-
-  eventForwardingUnsubscribes.push(
-    subscribePlanEventForwarding(
-      () => {
-        const win = getWin();
-        return win && !win.isDestroyed() ? win.webContents : null;
-      },
-      () => singleSessionBridge.getPlanController(),
-    ),
-  );
-
-  eventForwardingUnsubscribes.push(
-    subscribeTodoEventForwarding(
-      () => {
-        const win = getWin();
-        return win && !win.isDestroyed() ? win.webContents : null;
-      },
-      () => singleSessionBridge.getTodoController(),
-    ),
-  );
+  void getWin;
+  void singleSessionBridge;
 }
 
-export function teardownEventForwarding(): void {
-  for (const unsubscribe of eventForwardingUnsubscribes.splice(0)) {
-    try {
-      unsubscribe();
-    } catch (err) {
-      console.error("[ipc] Error tearing down event forwarding:", err);
+export function teardownEventForwarding(): void {}
+
+function webPreferences(bridge: SessionBridge): WebPreferencesPort {
+  const port = bridge as SessionBridge & Partial<WebPreferencesPort>;
+  if (typeof port.readWebPreferences !== "function" || typeof port.applyWebPreferences !== "function") {
+    throw new WebFault("UNAVAILABLE", "会话桥尚未提供网页偏好读写");
+  }
+  return port as SessionBridge & WebPreferencesPort;
+}
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function mapBridgeError(error: unknown): WebFault {
+  if (error instanceof WebFault) return error;
+  const message = messageOf(error);
+  if (message.includes("自定义")) {
+    return new WebFault("BAD_CONFIG", "该提供商的密钥请在自定义提供商中管理");
+  }
+  if (message.includes("Model not found") || message.includes("没有这个模型")) {
+    return new WebFault("MODEL_REQUIRED", "当前没有这个模型，请重新选择");
+  }
+  if (/busy|BUSY|正在运行|正在切换/.test(message)) {
+    return new WebFault("BUSY", "对话正在运行或切换，请稍后再改设置", true);
+  }
+  return new WebFault("STORAGE", message);
+}
+
+function liveState(bridge: SessionBridge): RpcSessionState | null {
+  try {
+    return bridge.getState();
+  } catch {
+    return null;
+  }
+}
+
+function assertCanWrite(bridge: SessionBridge, sessionId: string | undefined, requireSession: boolean): void {
+  const state = liveState(bridge);
+  if (!state) {
+    if (requireSession) throw new WebFault("STALE_SESSION", "没有可更改的对话");
+    return;
+  }
+  if (state.isStreaming || state.isCompacting || state.isRetrying === true || state.pendingMessageCount > 0) {
+    throw new WebFault("BUSY", "对话正在运行或切换，请稍后再改设置", true);
+  }
+  if (requireSession && state.sessionId !== sessionId) {
+    throw new WebFault("STALE_SESSION", "会话已切换，请刷新后再改");
+  }
+  if (!requireSession && sessionId !== undefined && sessionId !== "" && state.sessionId !== sessionId) {
+    throw new WebFault("STALE_SESSION", "会话已切换，请刷新后再改");
+  }
+}
+
+function readAuthDocument(): Record<string, unknown> {
+  const path = join(getAgentDir(), "auth.json");
+  if (!existsSync(path)) return {};
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new WebFault("STORAGE", "密钥文件无法读取，已停止写入");
+    }
+    return parsed as Record<string, unknown>;
+  } catch (error) {
+    if (error instanceof WebFault) throw error;
+    throw new WebFault("STORAGE", "密钥文件无法读取，已停止写入");
+  }
+}
+
+function storedKey(provider: string): string | undefined {
+  const entry = readAuthDocument()[provider];
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) return undefined;
+  const key = (entry as Record<string, unknown>).key;
+  return typeof key === "string" ? key : undefined;
+}
+
+function assertBuiltinKeyTarget(bridge: SessionBridge, provider: string): void {
+  const listed = bridge.getCustomProviders();
+  if (listed.schemaError?.includes("解析失败")) {
+    throw new WebFault("STORAGE", "模型配置无法读取，已停止写入密钥");
+  }
+  if (Object.hasOwn(listed.providers, provider)) {
+    throw new WebFault("BAD_CONFIG", "该提供商的密钥请在自定义提供商中管理");
+  }
+}
+
+function scrub(text: string, secret: string | undefined): string {
+  if (!secret || secret.length < 4) return text;
+  return text.split(secret).join("***");
+}
+
+function assertProviderUrl(baseUrl: string): void {
+  let url: URL;
+  try {
+    url = new URL(baseUrl);
+  } catch {
+    throw new WebFault("BAD_CONFIG", "接口地址无效");
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    throw new WebFault("BAD_CONFIG", "接口地址只允许 HTTP 或 HTTPS");
+  }
+  if (url.username || url.password) {
+    throw new WebFault("BAD_CONFIG", "接口地址不能包含密码");
+  }
+}
+
+function validateChanges(changes: Partial<Preferences>): void {
+  if (!changes || typeof changes !== "object" || Array.isArray(changes)) {
+    throw new WebFault("INVALID", "设置内容无效");
+  }
+  if (Object.hasOwn(changes, "defaultProvider") && changes.defaultProvider !== null && typeof changes.defaultProvider !== "string") {
+    throw new WebFault("INVALID", "默认提供商无效");
+  }
+  if (Object.hasOwn(changes, "defaultModel") && changes.defaultModel !== null && typeof changes.defaultModel !== "string") {
+    throw new WebFault("INVALID", "默认模型无效");
+  }
+  if (Object.hasOwn(changes, "defaultThinkingLevel") && !THINKING_LEVELS.has(changes.defaultThinkingLevel as ThinkingLevel)) {
+    throw new WebFault("INVALID", "思考强度无效");
+  }
+  if (Object.hasOwn(changes, "executionMode") && !EXECUTION_MODES.has(changes.executionMode as Preferences["executionMode"])) {
+    throw new WebFault("INVALID", "执行模式无效");
+  }
+  if (Object.hasOwn(changes, "transport") && !TRANSPORTS.has(changes.transport as Preferences["transport"])) {
+    throw new WebFault("INVALID", "传输方式无效");
+  }
+  const flags = ["defaultAcp", "compactEnabled", "retryEnabled", "autoResizeImages", "blockImages"] as const;
+  for (const key of flags) {
+    if (Object.hasOwn(changes, key) && typeof changes[key] !== "boolean") {
+      throw new WebFault("INVALID", "设置项类型无效");
     }
   }
-  eventForwardingSetup = false;
+  if (Object.hasOwn(changes, "enabledModels") && changes.enabledModels !== null) {
+    if (!Array.isArray(changes.enabledModels) || changes.enabledModels.some((item) => typeof item !== "string")) {
+      throw new WebFault("INVALID", "启用模型列表无效");
+    }
+  }
+  if (Object.hasOwn(changes, "takeHerEyes")) {
+    const eyes = changes.takeHerEyes;
+    if (!eyes || typeof eyes !== "object" || typeof eyes.enabled !== "boolean") {
+      throw new WebFault("INVALID", "视觉模型设置无效");
+    }
+    if (eyes.provider !== undefined && typeof eyes.provider !== "string") {
+      throw new WebFault("INVALID", "视觉模型设置无效");
+    }
+    if (eyes.modelId !== undefined && typeof eyes.modelId !== "string") {
+      throw new WebFault("INVALID", "视觉模型设置无效");
+    }
+  }
+}
+
+function pickSdk(changes: Partial<Preferences>): Partial<Preferences> {
+  const picked: Partial<Preferences> = {};
+  for (const key of SDK_FIELDS) {
+    if (Object.hasOwn(changes, key)) {
+      if (key === "enabledModels") picked.enabledModels = changes.enabledModels ?? null;
+      else if (key === "executionMode" && changes.executionMode) picked.executionMode = changes.executionMode;
+      else if (key === "transport" && changes.transport) picked.transport = changes.transport;
+      else if (key === "compactEnabled") picked.compactEnabled = changes.compactEnabled;
+      else if (key === "retryEnabled") picked.retryEnabled = changes.retryEnabled;
+      else if (key === "autoResizeImages") picked.autoResizeImages = changes.autoResizeImages;
+      else if (key === "blockImages") picked.blockImages = changes.blockImages;
+    }
+  }
+  return picked;
+}
+
+function pickGui(changes: Partial<Preferences>): WebGuiChanges {
+  const picked: WebGuiChanges = {};
+  for (const key of GUI_FIELDS) {
+    if (!Object.hasOwn(changes, key)) continue;
+    if (key === "defaultProvider") picked.defaultProvider = changes.defaultProvider ?? null;
+    else if (key === "defaultModel") picked.defaultModel = changes.defaultModel ?? null;
+    else if (key === "defaultThinkingLevel" && changes.defaultThinkingLevel) picked.defaultThinkingLevel = changes.defaultThinkingLevel;
+    else if (key === "defaultAcp" && typeof changes.defaultAcp === "boolean") picked.defaultAcp = changes.defaultAcp;
+    else if (key === "takeHerEyes" && changes.takeHerEyes) picked.takeHerEyes = changes.takeHerEyes;
+  }
+  return picked;
+}
+
+function readPreferences(bridge: SessionBridge, store: SettingsStore): Preferences {
+  const sdk = webPreferences(bridge).readWebPreferences();
+  const gui = store.readWebGui();
+  return {
+    ...sdk,
+    defaultProvider: gui.defaultProvider,
+    defaultModel: gui.defaultModel,
+    defaultThinkingLevel: gui.defaultThinkingLevel,
+    defaultAcp: gui.defaultAcp,
+    takeHerEyes: gui.takeHerEyes,
+  };
+}
+
+function toWebSession(state: RpcSessionState, models: ModelInfo[]): WebSession {
+  const current = state.model;
+  const modelReady = !!current && models.some((model) => model.provider === current.provider && model.id === current.id);
+  return {
+    sessionId: state.sessionId,
+    sessionName: state.sessionName,
+    model: state.model,
+    thinkingLevel: state.thinkingLevel,
+    executionMode: state.executionMode,
+    acp: state.acp ?? { enabled: false, locked: false },
+    modelReady,
+    head: null,
+  };
+}
+
+export function createSettingsApi(bridge: SessionBridge, store: SettingsStore): SettingsApi {
+  let writing = false;
+
+  async function exclusive<T>(run: () => Promise<T>): Promise<T> {
+    if (writing) throw new WebFault("BUSY", "正在写入设置", true);
+    writing = true;
+    try {
+      return await run();
+    } finally {
+      writing = false;
+    }
+  }
+
+  async function execute(input: SettingsCommand): Promise<SettingsData<SettingsCommand>> {
+    switch (input.type) {
+      case "get_auth_status":
+        return bridge.getAuthStatus();
+      case "get_available_models":
+        return { models: bridge.getAvailableModels() };
+      case "get_custom_providers": {
+        const listed = bridge.getCustomProviders();
+        if (listed.schemaError?.includes("解析失败")) {
+          throw new WebFault("STORAGE", listed.schemaError);
+        }
+        return listed;
+      }
+      case "set_api_key":
+        return exclusive(async () => {
+          if (typeof input.provider !== "string" || input.provider.trim() === "" || typeof input.key !== "string" || input.key.trim() === "") {
+            throw new WebFault("INVALID", "提供商或密钥无效");
+          }
+          assertCanWrite(bridge, undefined, false);
+          assertBuiltinKeyTarget(bridge, input.provider);
+          const key = input.key.trim();
+          try {
+            bridge.setApiKey(input.provider, key);
+          } catch (error) {
+            throw mapBridgeError(error);
+          }
+          if (storedKey(input.provider) !== key) {
+            throw new WebFault("STORAGE", "密钥未能写入磁盘");
+          }
+          return null;
+        });
+      case "remove_auth":
+        return exclusive(async () => {
+          if (typeof input.provider !== "string" || input.provider.trim() === "") {
+            throw new WebFault("INVALID", "提供商无效");
+          }
+          assertCanWrite(bridge, undefined, false);
+          assertBuiltinKeyTarget(bridge, input.provider);
+          try {
+            bridge.removeAuth(input.provider);
+          } catch (error) {
+            throw mapBridgeError(error);
+          }
+          if (storedKey(input.provider) !== undefined) {
+            throw new WebFault("STORAGE", "密钥未能从磁盘移除");
+          }
+          return null;
+        });
+      case "set_custom_providers":
+        return exclusive(async () => {
+          if (!input.providers || typeof input.providers !== "object" || Array.isArray(input.providers)) {
+            throw new WebFault("INVALID", "提供商配置无效");
+          }
+          for (const provider of Object.values(input.providers)) {
+            if (provider.baseUrl !== undefined) assertProviderUrl(provider.baseUrl);
+            for (const model of [...(provider.models ?? []), ...Object.values(provider.modelOverrides ?? {})]) {
+              if (typeof model.baseUrl === "string") assertProviderUrl(model.baseUrl);
+            }
+          }
+          assertCanWrite(bridge, undefined, false);
+          const result = bridge.setCustomProviders(input.providers as Record<string, CustomProviderConfig>);
+          if (!result.success) {
+            throw new WebFault("STORAGE", result.error || "配置写入失败");
+          }
+          return {
+            sessionActive: result.sessionActive,
+            ...(result.schemaError ? { schemaError: result.schemaError } : {}),
+          };
+        });
+      case "fetch_provider_models": {
+        if (typeof input.baseUrl !== "string" || !PROVIDER_APIS.has(input.api)) {
+          throw new WebFault("BAD_CONFIG", "接口地址或协议无效");
+        }
+        assertProviderUrl(input.baseUrl);
+        const result = await bridge.fetchProviderModels({
+          baseUrl: input.baseUrl,
+          api: input.api,
+          apiKey: input.apiKey,
+          providerName: input.providerName,
+        });
+        if (!result.success) {
+          throw new WebFault("BAD_CONFIG", scrub(result.error, input.apiKey));
+        }
+        return { models: result.models };
+      }
+      case "get_preferences":
+        return readPreferences(bridge, store);
+      case "save_preferences":
+        return exclusive(async () => {
+          validateChanges(input.changes);
+          assertCanWrite(bridge, input.sessionId, false);
+          const sdk = pickSdk(input.changes);
+          const gui = pickGui(input.changes);
+          if (Object.keys(sdk).length > 0) {
+            try {
+              await webPreferences(bridge).applyWebPreferences(sdk);
+            } catch (error) {
+              throw mapBridgeError(error);
+            }
+          }
+          if (Object.keys(gui).length > 0) {
+            try {
+              store.mergeWebPreferences(gui);
+              bridge.updateGuiSettings(store.webDefaults());
+            } catch (error) {
+              const applied = Object.keys(sdk).length > 0 ? "运行偏好已保存。" : "";
+              throw new WebFault("STORAGE", `${applied}界面偏好未写入，未保存的内容仍留在原处。${messageOf(error)}`);
+            }
+          }
+          return readPreferences(bridge, store);
+        });
+      case "set_model":
+        return exclusive(async () => {
+          if (typeof input.provider !== "string" || input.provider.trim() === "" || typeof input.modelId !== "string" || input.modelId.trim() === "") {
+            throw new WebFault("INVALID", "模型无效");
+          }
+          assertCanWrite(bridge, input.sessionId, true);
+          try {
+            await bridge.setModel(input.provider, input.modelId);
+          } catch (error) {
+            throw mapBridgeError(error);
+          }
+          const state = bridge.getState();
+          if (state.model) {
+            try {
+              store.mergeWebPreferences({
+                defaultProvider: state.model.provider,
+                defaultModel: state.model.id,
+              });
+              bridge.updateGuiSettings(store.webDefaults());
+            } catch (error) {
+              throw new WebFault("STORAGE", `当前对话的模型已更改，默认模型未写入。${messageOf(error)}`);
+            }
+          }
+          return toWebSession(state, bridge.getAvailableModels());
+        });
+      case "set_thinking_level":
+        return exclusive(async () => {
+          if (!THINKING_LEVELS.has(input.level)) {
+            throw new WebFault("INVALID", "思考强度无效");
+          }
+          assertCanWrite(bridge, input.sessionId, true);
+          try {
+            bridge.setThinkingLevel(input.level);
+          } catch (error) {
+            throw mapBridgeError(error);
+          }
+          const state = bridge.getState();
+          try {
+            store.mergeWebPreferences({ defaultThinkingLevel: state.thinkingLevel });
+            bridge.updateGuiSettings(store.webDefaults());
+          } catch (error) {
+            throw new WebFault("STORAGE", `当前对话的思考强度已更改，默认值未写入。${messageOf(error)}`);
+          }
+          return toWebSession(state, bridge.getAvailableModels());
+        });
+      default:
+        throw new WebFault("INVALID", "不支持的设置命令");
+    }
+  }
+
+  return {
+    async call(input) {
+      try {
+        return (await execute(input)) as SettingsData<typeof input>;
+      } catch (error) {
+        throw error instanceof WebFault ? error : mapBridgeError(error);
+      }
+    },
+  };
 }
 
 export {

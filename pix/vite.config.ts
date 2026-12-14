@@ -19,17 +19,15 @@ export default defineConfig({
     emptyOutDir: true,
   },
   server: {
+    host: '127.0.0.1',
     port: 5173,
     strictPort: true,
     proxy: {
-      '/api': { target: API_TARGET, changeOrigin: true },
-      '/ws': { target: API_TARGET, ws: true, changeOrigin: true },
+      '/api': { target: API_TARGET, changeOrigin: false },
+      '/ws': { target: API_TARGET, ws: true, changeOrigin: false },
     },
     fs: {
-      allow: [
-        resolve(__dirname, '.'),
-        resolve(__dirname, '../..'),
-      ],
+      allow: [resolve(__dirname, '.')],
     },
   },
 })

@@ -44,10 +44,6 @@ function api(): PixApi {
       windowIsMaximized: async () => false,
       onWindowMaximizeChange: () => () => {},
       deleteSession: async () => ({ success: false }),
-      mcpGetServers: async () => [],
-      mcpGetConfig: async () => ({ configPaths: [], errors: [] }),
-      mcpListResources: async () => [],
-      mcpReadResource: async () => ({ server: "", contents: [] }),
     } as unknown as PixApi;
   }
   return window.pixApi;

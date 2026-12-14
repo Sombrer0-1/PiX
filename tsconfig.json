@@ -16,7 +16,6 @@
 			"@earendil-works/pix-runtime/shared": ["./packages/pix-runtime/src/shared/index.ts"],
 			"@earendil-works/pix-runtime/*.js": ["./packages/pix-runtime/src/*.ts"],
 			"@earendil-works/pix-runtime/*": ["./packages/pix-runtime/src/*.ts"],
-			"pi-mcp-adapter": ["./packages/mcp-adapter/src/index.ts"],
 			"@earendil-works/pi-coding-agent/*": ["./packages/coding-agent/src/*"],
 			"typebox": ["./node_modules/typebox"],
 			"@earendil-works/pi-tui": ["./packages/tui/src/index.ts"],
@@ -25,6 +24,18 @@
 			"@earendil-works/pi-agent-old/*": ["./packages/agent-old/src/*"]
 		}
 	},
-	"include": ["packages/*/src/**/*", "packages/*/test/**/*", "packages/coding-agent/examples/**/*"],
+	"include": [
+		"packages/ai/src/**/*",
+		"packages/ai/test/**/*",
+		"packages/agent/src/**/*",
+		"packages/agent/test/**/*",
+		"packages/tui/src/**/*",
+		"packages/tui/test/**/*",
+		"packages/coding-agent/src/**/*",
+		"packages/coding-agent/test/**/*",
+		"packages/coding-agent/examples/**/*",
+		"packages/pix-runtime/src/**/*",
+		"packages/pix-runtime/test/**/*"
+	],
 	"exclude": ["**/dist/**"]
 }

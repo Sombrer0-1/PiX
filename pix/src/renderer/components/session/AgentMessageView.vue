@@ -1,49 +1,143 @@
 <script setup lang="ts">
 /**
- * AgentMessageView - agent-message block, pure display (perf SDD §3.6/§4.3)
- *
- * Extracted from SessionView's inline agent-message branch so each block owns
- * its own render scope: with primitive-type props (content / isStreaming) Vue
- * skips re-rendering blocks whose props are unchanged, so marked runs only on
- * blocks whose content actually changed. The emitted DOM is identical to the
- * former inline branch (.agent-block > .agent-content.markdown-body + the
- * streaming class); the code-copy button keeps working through the
- * container-level click delegation on .session-view, so no events are wired
- * here. No store / rpc / block-object references — content strings only.
+ * Agent message block. Primitive props keep unchanged content from re-parsing.
+ * HTML is sanitized here, before v-html. Code copy is handled in this component.
  */
-import { computed } from "vue";
-import { renderMarkdown } from "@/utils/markdown";
+import { computed, onUnmounted, ref } from "vue";
+import { codeCheckIcon, codeCopyIcon, renderMarkdown, sanitizeViewHtml } from "@/utils/markdown";
 
 const props = defineProps<{
   content: string;
   isStreaming: boolean;
 }>();
 
-const html = computed(() => renderMarkdown(props.content));
+const html = computed(() => sanitizeViewHtml(renderMarkdown(props.content)));
+const articleBody = ref<HTMLElement | null>(null);
+const copyLabel = ref("复制正文");
+let feedbackTimer: number | undefined;
+onUnmounted(() => window.clearTimeout(feedbackTimer));
+
+function isSafeLink(href: string): boolean {
+  return /^https?:\/\//i.test(href);
+}
+
+async function writeClipboardText(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // 剪贴板权限失败时改用选区复制。
+  }
+  const textarea = document.createElement("textarea");
+  try {
+    textarea.value = text;
+    textarea.setAttribute("readonly", "");
+    textarea.style.position = "fixed";
+    textarea.style.opacity = "0";
+    document.body.appendChild(textarea);
+    textarea.select();
+    return document.execCommand("copy");
+  } catch {
+    return false;
+  } finally {
+    textarea.remove();
+  }
+}
+
+async function copyAnswer(): Promise<void> {
+  if (!props.content) return;
+  const copied = await writeClipboardText(articleBody.value?.innerText.trim() || props.content);
+  copyLabel.value = copied ? "已复制" : "复制失败，请手动选择正文";
+  window.clearTimeout(feedbackTimer);
+  feedbackTimer = window.setTimeout(() => { copyLabel.value = "复制正文"; }, 2000);
+}
+
+async function onActivate(event: MouseEvent): Promise<void> {
+  const target = event.target;
+  if (!target || typeof (target as Element).closest !== "function") return;
+  const element = target as Element;
+
+  const copyButton = element.closest("button.code-copy-btn, button[data-copy-code='true']");
+  if (copyButton) {
+    event.preventDefault();
+    event.stopPropagation();
+    const next = copyButton.nextElementSibling;
+    const code = copyButton.closest(".code-block")?.querySelector("code")
+      ?? (next && next.tagName.toUpperCase() === "PRE" ? next.querySelector("code") : null);
+    const text = code?.textContent ?? "";
+    if (!text) return;
+    const copied = await writeClipboardText(text);
+    if (!copied || !copyButton.isConnected) return;
+    copyButton.classList.add("copied");
+    copyButton.setAttribute("title", "已复制");
+    copyButton.setAttribute("aria-label", "已复制");
+    copyButton.innerHTML = codeCheckIcon;
+    window.setTimeout(() => {
+      if (!copyButton.isConnected) return;
+      copyButton.classList.remove("copied");
+      copyButton.setAttribute("title", "复制代码");
+      copyButton.setAttribute("aria-label", "复制代码");
+      copyButton.innerHTML = codeCopyIcon;
+    }, 1200);
+    return;
+  }
+
+  const link = element.closest("a");
+  if (!link) return;
+  event.stopPropagation();
+  const href = link.getAttribute("href") ?? "";
+  if (!isSafeLink(href)) event.preventDefault();
+}
 </script>
 
 <template>
-  <div class="agent-block">
+  <div class="agent-block" @click="onActivate">
     <div
+      ref="articleBody"
       class="agent-content markdown-body"
       :class="{ streaming: isStreaming }"
       v-html="html"
     ></div>
+    <button
+      v-if="content"
+      class="copy-answer"
+      type="button"
+      aria-live="polite"
+      @click.stop="copyAnswer"
+    >
+      <i class="mdi" :class="copyLabel === '已复制' ? 'mdi-check' : 'mdi-content-copy'" aria-hidden="true"></i>
+      {{ copyLabel }}
+    </button>
   </div>
 </template>
 
 <style scoped>
-/* Mirrors the agent-block / agent-content rules that used to reach this DOM
-   from SessionView's scoped styles (only the child's root node keeps the
-   parent scope attribute, so the inner rules travel with the component). */
 .agent-block {
-  margin-bottom: var(--pix-space-lg);
+  min-width: 0;
   animation: block-in 0.18s ease-out;
 }
 
+.copy-answer {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 44px;
+  min-height: 44px;
+  margin: 5px 0 0 -9px;
+  padding: 0 9px;
+  border-radius: var(--pix-radius-md);
+  color: var(--pix-text-muted);
+  font-size: var(--pix-text-md);
+}
+.copy-answer .mdi { font-size: 17px; }
+.copy-answer:hover { color: var(--pix-accent); background: var(--pix-accent-light); }
+
 .agent-content {
-  font-size: var(--pix-text-base);
-  line-height: var(--pix-leading-relaxed);
+  font-size: var(--pix-text-lg);
+  line-height: 1.85;
+  overflow-wrap: anywhere;
   color: var(--pix-text-body);
   max-width: 100%;
 }
@@ -54,14 +148,14 @@ const html = computed(() => renderMarkdown(props.content));
 .agent-content :deep(li) { margin-bottom: var(--pix-space-xs); }
 .agent-content :deep(h1), .agent-content :deep(h2), .agent-content :deep(h3), .agent-content :deep(h4) { margin: var(--pix-space-lg) 0 var(--pix-space-sm); font-weight: var(--pix-weight-semibold); line-height: var(--pix-leading-tight); }
 .agent-content :deep(h1) { font-size: var(--pix-text-xl); }
-.agent-content :deep(h2) { font-size: var(--pix-text-lg); }
-.agent-content :deep(h3) { font-size: var(--pix-text-md); }
-.agent-content :deep(h4) { font-size: var(--pix-text-base); }
+.agent-content :deep(h2) { font-size: 20px; }
+.agent-content :deep(h3), .agent-content :deep(h4) { font-size: var(--pix-text-lg); }
+.agent-content :deep(:first-child) { margin-top: 0; }
 .agent-content :deep(blockquote) { border-left: 3px solid var(--pix-border); padding-left: var(--pix-space-md); color: var(--pix-text-secondary); margin: var(--pix-space-md) 0; }
 .agent-content :deep(table) {
   border-collapse: collapse;
   margin: var(--pix-space-md) 0;
-  font-size: var(--pix-text-sm);
+  font-size: 16px;
   width: 100%;
   display: block;
   max-width: 100%;
@@ -84,11 +178,11 @@ const html = computed(() => renderMarkdown(props.content));
 .agent-content :deep(.code-block pre) {
   margin: 0;
   padding: var(--pix-space-lg);
-  padding-top: 38px;
-  background: #f7f8fc;
+  padding-top: 56px;
+  background: var(--pix-bg-code);
   border-color: var(--pix-border-light);
   color: var(--pix-text-body);
-  font-size: var(--pix-text-sm);
+  font-size: var(--pix-text-md);
   line-height: 1.65;
 }
 .agent-content :deep(.code-block code) {
@@ -103,8 +197,10 @@ const html = computed(() => renderMarkdown(props.content));
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 28px;
-  height: 28px;
+  min-width: 44px;
+  min-height: 44px;
+  width: 44px;
+  height: 44px;
   border-radius: var(--pix-radius-md);
   background: #ffffff;
   border: 1px solid var(--pix-border);

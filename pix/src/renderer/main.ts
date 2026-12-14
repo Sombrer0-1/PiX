@@ -14,11 +14,6 @@ import "katex/dist/katex.min.css";
 import App from "./App.vue";
 import router from "./router";
 import "./assets/styles/main.css";
-import "./types/ipc";
-import { installWebPixApi } from "./utils/web-bridge";
-
-// Install HTTP/WebSocket PixApi before any store touches window.pixApi.
-installWebPixApi();
 
 const vuetify = createVuetify({
   components: { ...vuetifyComponents },
@@ -67,21 +62,21 @@ const vuetify = createVuetify({
     themes: {
       light: {
         colors: {
-          background: "#ffffff",
+          background: "#fcfbf8",
           surface: "#ffffff",
-          "surface-variant": "#f8f9fb",
-          primary: "#6b5ce7",
-          "primary-darken-1": "#584bcc",
-          secondary: "#30394b",
-          "secondary-darken-1": "#334155",
-          error: "#bf575d",
+          "surface-variant": "#f0f3ee",
+          primary: "#206252",
+          "primary-darken-1": "#154c40",
+          secondary: "#425a53",
+          "secondary-darken-1": "#233f35",
+          error: "#a13e30",
           success: "#368967",
           warning: "#f59e0b",
-          "on-background": "#202737",
-          "on-surface": "#202737",
-          "on-surface-variant": "#30394b",
+          "on-background": "#203831",
+          "on-surface": "#203831",
+          "on-surface-variant": "#425a53",
           "on-primary": "#ffffff",
-          "border-color": "#e8eaf0",
+          "border-color": "#e1e6df",
         },
       },
     },

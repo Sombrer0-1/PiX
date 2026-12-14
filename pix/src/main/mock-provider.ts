@@ -1,18 +1,16 @@
 /**
  * Local mock model for pix-lite demos without real credentials.
  *
- * Enable with PIX_MOCK=1, or automatically when auth.json has no providers
- * and PIX_MOCK is not explicitly "0".
+ * Enable only when PIX_MOCK=1. An empty auth.json does not turn it on,
+ * and this module never writes the mock into the real default model.
  */
-import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
 import {
   fauxAssistantMessage,
   getApiProvider,
   registerFauxProvider,
   type FauxProviderRegistration,
 } from "@earendil-works/pi-ai";
-import { getAgentDir, type ExtensionFactory } from "@earendil-works/pi-coding-agent";
+import type { ExtensionFactory } from "@earendil-works/pi-coding-agent";
 
 export const MOCK_PROVIDER = "pix-mock";
 export const MOCK_MODEL_ID = "local-echo";
@@ -24,30 +22,8 @@ export interface MockProviderHandle {
   extensionFactory: ExtensionFactory | null;
 }
 
-function authLooksEmpty(agentDir: string): boolean {
-  const authPath = join(agentDir, "auth.json");
-  if (!existsSync(authPath)) return true;
-  try {
-    const raw = readFileSync(authPath, "utf8").trim();
-    if (!raw || raw === "{}") return true;
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
-    const keys = Object.keys(parsed);
-    if (keys.length === 0) return true;
-    const oauth = parsed.oauth;
-    const apiKeys = parsed.apiKeys ?? parsed.api_keys;
-    const oauthEmpty = !oauth || (typeof oauth === "object" && Object.keys(oauth as object).length === 0);
-    const apiEmpty = !apiKeys || (typeof apiKeys === "object" && Object.keys(apiKeys as object).length === 0);
-    return oauthEmpty && apiEmpty && keys.every((k) => k === "oauth" || k === "apiKeys" || k === "api_keys");
-  } catch {
-    return true;
-  }
-}
-
-export function shouldEnableMock(env: NodeJS.ProcessEnv = process.env, agentDir = getAgentDir()): boolean {
-  const flag = (env.PIX_MOCK ?? "").trim().toLowerCase();
-  if (flag === "0" || flag === "false" || flag === "off") return false;
-  if (flag === "1" || flag === "true" || flag === "on") return true;
-  return authLooksEmpty(agentDir);
+export function shouldEnableMock(env: NodeJS.ProcessEnv = process.env): boolean {
+  return (env.PIX_MOCK ?? "").trim() === "1";
 }
 
 function lastUserText(context: { messages: Array<{ role?: string; content?: unknown }> }): string {
@@ -120,6 +96,6 @@ export function createMockProviderHandle(): MockProviderHandle {
     });
   };
 
-  console.log("[main] mock model enabled: " + MOCK_PROVIDER + "/" + MOCK_MODEL_ID + " (PIX_MOCK / empty auth)");
+  console.log("[main] mock model enabled: " + MOCK_PROVIDER + "/" + MOCK_MODEL_ID + " (PIX_MOCK=1)");
   return { enabled: true, registration, extensionFactory };
 }

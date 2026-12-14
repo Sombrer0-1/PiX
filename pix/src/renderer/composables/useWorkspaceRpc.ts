@@ -4,10 +4,6 @@ import type {
   AuthStatusMap,
   ClipboardImage,
   ModelInfo,
-  McpConfigInfo,
-  McpResourceContent,
-  McpResourceInfo,
-  McpServerInfo,
   ResourceStatus,
   RpcCommand,
   RpcSessionState,
@@ -39,11 +35,6 @@ export function useWorkspaceRpc() {
     isConnected: computed(() => singleRpc.isConnected.value),
     getBackgroundTasks: () => singleRpc.getBackgroundTasks(),
     stopBackgroundTask: (taskId: string) => singleRpc.stopBackgroundTask(taskId),
-    mcpGetServers: (): Promise<McpServerInfo[]> => singleRpc.mcpGetServers(),
-    mcpGetConfig: (): Promise<McpConfigInfo> => singleRpc.mcpGetConfig(),
-    mcpListResources: (serverName?: string): Promise<McpResourceInfo[]> => singleRpc.mcpListResources(serverName),
-    mcpReadResource: (serverName: string | undefined, uri: string): Promise<McpResourceContent> =>
-      singleRpc.mcpReadResource(serverName, uri),
     sendCommand: <T = unknown>(command: RpcCommand): Promise<T | null> => singleRpc.sendCommand<T>(command),
     sendCommandAsync: (command: RpcCommand): Promise<void> => singleRpc.sendCommandAsync(command),
     sendPrompt: (message: string, filePaths?: string[], images?: ClipboardImage[]): Promise<void> =>
