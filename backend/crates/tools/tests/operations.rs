@@ -6,6 +6,61 @@ use std::time::Duration;
 use tools::{Execution, Input};
 
 #[tokio::test]
+async fn line_scans_keep_crlf_offsets_utf8_errors_and_grep_previews() {
+    let dir = tempfile::tempdir().unwrap();
+    let signal = CancellationToken::new();
+    let emit: Emit = Arc::new(|_| panic!("unexpected input"));
+    let tools = Execution {
+        input: &Input::default(),
+        emit: &emit,
+        cwd: dir.path(),
+        cancel: &signal,
+        mode: "read-only",
+    };
+    let file = dir.path().join("lines");
+    fs::write(&file, "first\r\n\nnext\r\nlast\r").unwrap();
+    assert_eq!(
+        tools
+            .run("read", &json!({"path":"lines","offset":2}))
+            .await
+            .unwrap(),
+        "\nnext\nlast\r\n"
+    );
+    fs::write(&file, b"one\n\xFF\ntwo\n").unwrap();
+    assert!(
+        tools
+            .run("read", &json!({"path":"lines","offset":3}))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        tools.run("grep", &json!({"pattern":"."})).await.unwrap(),
+        "lines:1: one\n"
+    );
+    fs::write(
+        &file,
+        format!("skip\n{}\r\nzero\0\nmore\n", "文".repeat(2048)),
+    )
+    .unwrap();
+    assert_eq!(
+        tools
+            .run("grep", &json!({"pattern":"文|more"}))
+            .await
+            .unwrap(),
+        format!("lines:2: {}\n", "文".repeat(1024))
+    );
+    fs::write(&file, "文".repeat(24000)).unwrap();
+    let read = tools.run("read", &json!({"path":"lines"})).await.unwrap();
+    assert_eq!(read.lines().next().unwrap().len(), 65535);
+    assert!(read.ends_with("第 1 行开始]"));
+    let common = tools::definitions(false);
+    let acp = tools::definitions(true);
+    assert_eq!(&acp[..common.len()], common);
+    assert_eq!(acp.len(), common.len() + 4);
+    assert!(common.iter().all(|tool| tool["name"] != "compress"));
+}
+
+#[tokio::test]
 async fn utf8_ranges_and_exact_edits_preserve_unmatched_lines() {
     let dir = tempfile::tempdir().unwrap();
     let signal = CancellationToken::new();

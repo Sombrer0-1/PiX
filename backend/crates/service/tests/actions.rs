@@ -1,7 +1,7 @@
 //! Exercise admission with a controllable agent and no HTTP stack or actual credentials.
 use agent_api::{
-    AgentCore, AgentEvent, AgentRequest, CancellationToken, Config, Emit, IndexedRun, Outcome,
-    PreparedInput, Result,
+    AgentCore, AgentEvent, AgentRequest, CancellationToken, Config, Emit, Fault, IndexedRun,
+    Outcome, PreparedInput, Result,
 };
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -9,7 +9,10 @@ use service::Host;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use storage::{Change, WebStore};
-use tokio::{sync::Notify, time::timeout};
+use tokio::{
+    sync::{Notify, broadcast::error::TryRecvError},
+    time::timeout,
+};
 
 #[derive(Default)]
 struct Fake {
@@ -18,6 +21,7 @@ struct Fake {
     finished: Mutex<Vec<String>>,
     late: Mutex<Option<Emit>>,
     question: Notify,
+    fail_save: bool,
 }
 
 #[async_trait]
@@ -52,7 +56,10 @@ impl AgentCore for Fake {
         Value::Null
     }
     fn runs(&self) -> Vec<IndexedRun> {
-        self.runs.lock().unwrap().clone()
+        panic!("service operations must not clone the entire history")
+    }
+    fn with_runs(&self, visit: &mut dyn FnMut(&[IndexedRun])) {
+        visit(&self.runs.lock().unwrap());
     }
     async fn sessions(&self, _: Option<String>) -> Result<Value> {
         unreachable!()
@@ -75,7 +82,7 @@ impl AgentCore for Fake {
     fn builtin_listing_allowed(&self, provider: &str, url: &str) -> bool {
         provider == "openai" && self.listing.as_deref() == Some(url)
     }
-    fn configure(&self, _: Config) -> Result<()> {
+    fn configure(&self, _: Arc<Config>) -> Result<()> {
         unreachable!()
     }
     async fn set_model(&self, _: String, _: String) -> Result<()> {
@@ -94,6 +101,7 @@ impl AgentCore for Fake {
         self.runs.lock().unwrap().push(IndexedRun {
             base: r.base,
             view: view.clone(),
+            json_len: Default::default(),
         });
         *self.late.lock().unwrap() = Some(emit.clone());
         emit(AgentEvent::Accepted(view));
@@ -105,8 +113,13 @@ impl AgentCore for Fake {
         cancel.cancelled().await;
         Ok(Outcome::new("completed"))
     }
-    async fn finish(&self, _: &str, outcome: Outcome) -> Result<()> {
-        self.runs.lock().unwrap()[0].view["phase"] = json!(outcome.phase);
+    async fn finish(&self, id: &str, outcome: Outcome) -> Result<()> {
+        if self.fail_save {
+            return Err(Fault::new("STORAGE", "fixture"));
+        }
+        let mut runs = self.runs.lock().unwrap();
+        let run = runs.iter_mut().find(|r| r.view["id"] == id).unwrap();
+        run.view["phase"] = json!(outcome.phase);
         self.finished.lock().unwrap().push(outcome.phase);
         Ok(())
     }
@@ -124,7 +137,7 @@ async fn single_receipt_pending_input_stop_and_late_event() {
     let (first, second) = tokio::join!(host.command(cmd.clone()), host.command(cmd.clone()));
     assert_eq!(first.unwrap()["replayed"], false);
     assert_eq!(second.unwrap()["replayed"], true);
-    assert_eq!(engine.runs().len(), 1);
+    assert_eq!(engine.runs.lock().unwrap().len(), 1);
     timeout(Duration::from_secs(2), engine.question.notified())
         .await
         .unwrap();
@@ -153,7 +166,8 @@ async fn single_receipt_pending_input_stop_and_late_event() {
         .unwrap();
     timeout(Duration::from_secs(2), async {
         loop {
-            if frames.recv().await.unwrap()["run"]["phase"] == "cancelled" {
+            let frame: Value = serde_json::from_slice(&frames.recv().await.unwrap()).unwrap();
+            if frame["run"]["phase"] == "cancelled" {
                 break;
             }
         }
@@ -164,6 +178,166 @@ async fn single_receipt_pending_input_stop_and_late_event() {
     let snapshot = host.state().await.unwrap();
     engine.late.lock().unwrap().as_ref().unwrap()(AgentEvent::Answer("不应送达".into()));
     assert_eq!(snapshot, host.state().await.unwrap());
+    host.shutdown().await;
+}
+
+fn completed(id: &str) -> IndexedRun {
+    IndexedRun {
+        base: None,
+        view: json!({"id":id,"phase":"completed","text":"ok","answer":"","inputs":[],"results":[]}),
+        json_len: Default::default(),
+    }
+}
+
+#[tokio::test]
+async fn history_cursor_download_and_replay_use_the_borrowed_index() {
+    let mut rows: Vec<_> = (0..43).map(|i| completed(&i.to_string())).collect();
+    rows[0].view["inputs"] = json!([{"id":"file","name":"first.txt"}]);
+    rows[1].view["results"] = json!([{"id":"file","name":"second.txt"}]);
+    let engine = Arc::new(Fake {
+        runs: Mutex::new(rows),
+        ..Default::default()
+    });
+    let host = Host::new(engine.clone(), engine.clone(), Config::default());
+    let state = host.state().await.unwrap();
+    assert_eq!(state["before"], "23");
+    assert_eq!(state["runs"][0]["id"], "23");
+    assert_eq!(state["runs"][19]["id"], "42");
+    let page = host.history("s", "23").await.unwrap();
+    assert_eq!(page["before"], "3");
+    assert_eq!(page["runs"][19]["id"], "22");
+    let oldest = host.history("s", "3").await.unwrap();
+    assert!(oldest["before"].is_null());
+    assert_eq!(oldest["runs"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        host.history("s", "0").await.unwrap(),
+        json!({"runs":[],"before":null})
+    );
+    assert_eq!(
+        host.history("s", "gone").await.unwrap_err().code,
+        "STALE_HEAD"
+    );
+    assert_eq!(
+        host.history("other", "23").await.unwrap_err().code,
+        "STALE_SESSION"
+    );
+    assert_eq!(
+        host.download_ref("s", "file").await.unwrap()["name"],
+        "second.txt"
+    );
+    assert_eq!(
+        host.download_ref("other", "file").await.unwrap_err().code,
+        "NOT_FOUND"
+    );
+    let replay = json!({"type":"prompt","sessionId":"s","requestId":"0","message":"ok","base":null,"fileIds":["file"]});
+    assert_eq!(host.command(replay).await.unwrap()["replayed"], true);
+    let stop = json!({"type":"abort","sessionId":"s","runId":"1"});
+    assert_eq!(host.command(stop).await.unwrap()["phase"], "completed");
+    assert_eq!(host.state().await.unwrap(), state);
+    assert!(
+        engine
+            .runs
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|r| r.json_len.get().is_some())
+    );
+}
+
+#[tokio::test]
+async fn history_budget_includes_json_escapes_and_never_hides_the_last_run() {
+    let first = completed("old");
+    let mut latest = completed("new");
+    latest.view["phase"] = json!("running");
+    let overhead = serde_json::to_vec(&[&first.view, &latest.view])
+        .unwrap()
+        .len();
+    // A NUL takes six bytes in JSON. Fit exactly, then change the live answer by one byte.
+    let available = 524288 - overhead;
+    latest.view["answer"] = Value::String("\0".repeat(available / 6) + &"x".repeat(available % 6));
+    let engine = Arc::new(Fake {
+        runs: Mutex::new(vec![first, latest]),
+        ..Default::default()
+    });
+    let host = Host::new(engine.clone(), engine.clone(), Config::default());
+    let state = host.state().await.unwrap();
+    assert_eq!(state["runs"].as_array().unwrap().len(), 2);
+    assert_eq!(serde_json::to_vec(&state["runs"]).unwrap().len(), 524288);
+    {
+        let mut rows = engine.runs.lock().unwrap();
+        assert!(rows[0].json_len.get().is_some());
+        assert!(rows[1].json_len.get().is_none());
+        let Value::String(text) = &mut rows[1].view["answer"] else {
+            unreachable!()
+        };
+        text.push('x');
+    }
+    let state = host.state().await.unwrap();
+    assert_eq!(state["runs"].as_array().unwrap().len(), 1);
+    assert_eq!(state["before"], "new");
+    engine.runs.lock().unwrap()[1].view["answer"] = Value::String("\0".repeat(131072));
+    let state = host.state().await.unwrap();
+    assert_eq!(state["runs"][0]["id"], "new");
+    assert!(serde_json::to_vec(&state["runs"]).unwrap().len() > 524288);
+    assert_eq!(
+        host.history("s", "new").await.unwrap()["runs"][0]["id"],
+        "old"
+    );
+}
+
+#[tokio::test]
+async fn late_subscribers_share_frames_and_slow_receivers_still_lag() {
+    let engine = Arc::new(Fake {
+        fail_save: true,
+        ..Default::default()
+    });
+    let host = Host::new(engine.clone(), engine.clone(), Config::default());
+    let cmd = json!({"type":"prompt","sessionId":"s","requestId":"a","message":"ok","base":null,"fileIds":[]});
+    host.command(cmd).await.unwrap();
+    timeout(Duration::from_secs(2), engine.question.notified())
+        .await
+        .unwrap();
+    let state = host.state().await.unwrap();
+    assert_eq!(state["seq"], 3);
+    assert_eq!(state["runs"][0]["phase"], "waiting_input");
+    let same = json!({"type":"switch_session","sessionId":"s","targetId":"s"});
+    assert_eq!(host.command(same).await.unwrap(), state);
+    let (ready, mut fast) = host.subscribe();
+    let (_, mut slow) = host.subscribe();
+    assert_eq!(ready["seq"], state["seq"]);
+    assert_eq!(ready["bootId"], state["bootId"]);
+    let emit = engine.late.lock().unwrap().clone().unwrap();
+    emit(AgentEvent::Answer("文本\n\"".into()));
+    let a = fast.try_recv().unwrap();
+    let b = slow.try_recv().unwrap();
+    assert_eq!(a.as_ptr(), b.as_ptr());
+    let frame: Value = serde_json::from_slice(&a).unwrap();
+    assert_eq!(frame["seq"], 4);
+    assert_eq!(frame["bootId"], ready["bootId"]);
+    assert_eq!(frame["run"]["answer"], "文本\n\"");
+    assert_eq!(frame["pending"], state["pending"]);
+    for i in 0..9 {
+        emit(AgentEvent::Answer(i.to_string()));
+        let frame: Value = serde_json::from_slice(&fast.try_recv().unwrap()).unwrap();
+        assert_eq!(frame["seq"], i + 5);
+    }
+    assert!(matches!(slow.try_recv(), Err(TryRecvError::Lagged(1))));
+    let abort = json!({"type":"abort","sessionId":"s","runId":"a"});
+    host.command(abort).await.unwrap();
+    let stopping: Value = serde_json::from_slice(&fast.try_recv().unwrap()).unwrap();
+    assert_eq!(stopping["run"]["phase"], "stopping");
+    assert!(stopping["pending"].is_null());
+    let final_frame = timeout(Duration::from_secs(2), fast.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let done: Value = serde_json::from_slice(&final_frame).unwrap();
+    assert_eq!(done["seq"], 15);
+    assert_eq!(done["run"]["phase"], "failed");
+    assert_eq!(done["run"]["failure"]["code"], "STORAGE");
+    assert!(done["run"].get("activity").is_none());
+    assert!(chrono::DateTime::parse_from_rfc3339(done["run"]["endedAt"].as_str().unwrap()).is_ok());
+    assert_eq!(host.state().await.unwrap()["runs"][0], done["run"]);
     host.shutdown().await;
 }
 

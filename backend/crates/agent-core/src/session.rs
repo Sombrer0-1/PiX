@@ -1,4 +1,4 @@
-use agent_api::{Config, Fault, IndexedRun, Result};
+use agent_api::{Config, Fault, IndexedRun, Result, Storage};
 use chrono::Utc;
 use providers::{Model, Registry};
 use serde_json::{Value, json};
@@ -13,15 +13,6 @@ pub(crate) fn now() -> String {
 
 pub(crate) fn invalid_record() -> Fault {
     Fault::new("STORAGE", "会话记录损坏，原文件已保留。")
-}
-
-pub(crate) fn capped(mut answer: String) -> String {
-    let note = "\n\n（回复已截断）";
-    if answer.len() > 131072 {
-        answer.truncate(answer.floor_char_boundary(131072 - note.len()));
-        answer.push_str(note);
-    }
-    answer
 }
 
 #[derive(Default)]
@@ -70,6 +61,13 @@ pub(crate) struct Session {
     pub context: Context,
     created: String,
     modified: String,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Replay {
+    Full,
+    Row,
+    References,
 }
 
 impl Session {
@@ -123,18 +121,36 @@ impl Session {
         json!({"id":self.id,"title":self.name,"created":self.created,"modified":self.modified})
     }
 
+    pub fn cacheable(&self) -> bool {
+        // A manually edited file can contain arbitrarily large metadata.
+        self.name.len() + self.created.len() + self.modified.len() <= 2048
+    }
+
     pub fn active(&self) -> bool {
         self.runs
             .last()
             .is_some_and(|r| r.view["phase"] == "running")
     }
 
-    pub fn restore(id: &str, mut entries: Vec<Value>) -> Result<Self> {
-        let first = entries.first().ok_or_else(invalid_record)?;
+    pub async fn restore(storage: &dyn Storage, id: &str, mode: Replay) -> Result<Self> {
+        let mut session = None;
+        storage
+            .visit(id, &mut |entry| {
+                let s = match &mut session {
+                    Some(s) => s,
+                    None => session.insert(Self::from_header(id, &entry)?),
+                };
+                s.apply_record(entry, mode)
+            })
+            .await?;
+        session.ok_or_else(invalid_record)
+    }
+
+    fn from_header(id: &str, first: &Value) -> Result<Self> {
         if first["type"] != "start" || first["v"] != 1 || first["sessionId"] != id {
             return Err(invalid_record());
         }
-        let mut s = Self {
+        Ok(Self {
             id: id.into(),
             name: String::new(),
             selection: Value::Null,
@@ -143,22 +159,30 @@ impl Session {
             runs: vec![],
             stats: Stats::default(),
             context: Context::default(),
-            created: first["at"].as_str().ok_or_else(invalid_record)?.into(),
-            modified: now(),
-        };
-        for entry in entries.drain(..) {
-            s.apply(entry)?;
-        }
-        Ok(s)
+            created: String::new(),
+            modified: String::new(),
+        })
     }
 
-    pub fn apply(&mut self, mut entry: Value) -> Result<()> {
-        self.modified = entry["at"].as_str().ok_or_else(invalid_record)?.to_string();
+    pub fn apply(&mut self, entry: Value) -> Result<()> {
+        self.apply_record(entry, Replay::Full)
+    }
+
+    /// All modes validate the same sequence, including tool repair and block ranges.
+    /// List and reference scans discard message bodies and unneeded run fields.
+    fn apply_record(&mut self, mut entry: Value, mode: Replay) -> Result<()> {
+        let full = mode == Replay::Full;
+        entry["at"]
+            .as_str()
+            .ok_or_else(invalid_record)?
+            .clone_into(&mut self.modified);
         match entry["type"].as_str() {
             Some("start") => {
                 if self.active()
                     || entry["sessionId"] != self.id
-                    || entry["base"] != json!(self.head())
+                    || !self
+                        .head()
+                        .map_or_else(|| entry["base"].is_null(), |head| entry["base"] == head)
                     || !entry["run"]["id"].is_string()
                     || !entry["run"]["inputs"].is_array()
                     || !entry["run"]["results"].is_array()
@@ -178,39 +202,60 @@ impl Session {
                         .take(28)
                         .collect();
                 }
-                self.selection = entry["model"].take();
-                self.level = entry["level"].as_str().ok_or_else(invalid_record)?.into();
+                let level = entry["level"].as_str().ok_or_else(invalid_record)?;
+                if full {
+                    level.clone_into(&mut self.level);
+                    self.selection = entry["model"].take();
+                } else {
+                    let run = entry["run"].as_object_mut().unwrap();
+                    run.retain(|key, _| {
+                        matches!(key.as_str(), "id" | "phase")
+                            || (mode == Replay::References
+                                && matches!(key.as_str(), "inputs" | "results"))
+                    });
+                    if mode == Replay::Row {
+                        self.runs.clear();
+                    }
+                }
                 self.runs.push(IndexedRun {
                     view: entry["run"].take(),
-                    base: entry["base"].as_str().map(str::to_owned),
+                    base: if full {
+                        entry["base"].as_str().map(str::to_owned)
+                    } else {
+                        None
+                    },
+                    json_len: Default::default(),
                 });
-                self.context
-                    .messages
-                    .push(Arc::new(entry["message"].take()));
+                self.context.push(entry["message"].take(), full);
             }
             Some("configuration") => {
-                self.selection = entry["model"].take();
-                self.level = entry["level"].as_str().ok_or_else(invalid_record)?.into();
+                let level = entry["level"].as_str().ok_or_else(invalid_record)?;
+                if full {
+                    level.clone_into(&mut self.level);
+                    self.selection = entry["model"].take();
+                }
             }
             Some("rename") => self.name = entry["name"].as_str().ok_or_else(invalid_record)?.into(),
             Some("message") if self.active() => {
                 let view = &mut self.runs.last_mut().unwrap().view;
-                if entry["message"]["role"] == "assistant" {
+                if full && entry["message"]["role"] == "assistant" {
                     view["answer"] = entry["answer"].take();
                     self.stats.add(&entry["usage"]);
                 }
-                if entry["file"].is_object() {
+                if mode != Replay::Row && entry["file"].is_object() {
                     view["results"]
                         .as_array_mut()
                         .ok_or_else(invalid_record)?
                         .push(entry["file"].take());
                 }
-                self.context
-                    .messages
-                    .push(Arc::new(entry["message"].take()));
+                self.context.push(entry["message"].take(), full);
             }
-            Some("auxiliary") if self.active() => self.stats.add(&entry["usage"]),
-            Some("compression") if self.active() => self.context.load(&entry["blocks"])?,
+            Some("auxiliary") if self.active() => {
+                if full {
+                    self.stats.add(&entry["usage"]);
+                }
+            }
+            Some("compression") if self.active() => self.context.load(entry["blocks"].take())?,
             Some("end") if self.active() && entry["id"].as_str() == self.head() => {
                 if !matches!(
                     entry["outcome"]["phase"].as_str(),
@@ -220,12 +265,14 @@ impl Session {
                 }
                 let view = &mut self.runs.last_mut().unwrap().view;
                 view["phase"] = entry["outcome"]["phase"].take();
-                view["endedAt"] = entry["at"].take();
-                if entry["answer"].is_string() {
-                    view["answer"] = entry["answer"].take();
-                }
-                if entry["outcome"]["failure"].is_object() {
-                    view["failure"] = entry["outcome"]["failure"].take();
+                if full {
+                    view["endedAt"] = entry["at"].take();
+                    if entry["answer"].is_string() {
+                        view["answer"] = entry["answer"].take();
+                    }
+                    if entry["outcome"]["failure"].is_object() {
+                        view["failure"] = entry["outcome"]["failure"].take();
+                    }
                 }
                 self.context.repair();
             }

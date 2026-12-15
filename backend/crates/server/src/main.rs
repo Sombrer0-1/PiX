@@ -110,7 +110,7 @@ async fn run(secret: String) -> Result<()> {
         return Err(bad_config());
     }
     let disk = Arc::new(Disk::open(data, gui, work, mock, office().await)?);
-    let config = disk.config()?;
+    let config = Arc::new(disk.config()?);
     let core = agent_core::create(config.clone(), disk.clone()).await?;
     let host = Host::new(core, disk.clone(), config);
     let closing = CancellationToken::new();

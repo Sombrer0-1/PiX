@@ -1,5 +1,6 @@
+use std::fmt::Write;
 use std::fs;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
 
 use agent_api::CancellationToken;
@@ -15,6 +16,19 @@ fn text(source: &Value) -> Result<&str, String> {
 }
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
+}
+
+// Same terminator and UTF-8 handling as BufRead::lines, reusing a single allocation.
+fn next_line<'a>(reader: &mut impl BufRead, line: &'a mut String) -> io::Result<Option<&'a str>> {
+    line.clear();
+    if reader.read_line(line)? == 0 {
+        return Ok(None);
+    }
+    if let Some(s) = line.strip_suffix('\n') {
+        Ok(Some(s.strip_suffix('\r').unwrap_or(s)))
+    } else {
+        Ok(Some(line))
+    }
 }
 
 fn read(path: &Path, max: u64) -> Result<String, String> {
@@ -37,9 +51,9 @@ fn edit(path: &Path, args: &Value, cancel: &CancellationToken) -> Result<String,
         Value::Null if args["oldText"].is_string() => std::slice::from_ref(args),
         _ => return Err("需要 edits 数组".into()),
     };
-    let mut ranges = vec![];
+    let mut ranges = Vec::with_capacity(edits.len());
+    let crlf = data.contains("\r\n");
     for e in edits {
-        let crlf = data.contains("\r\n");
         let normalize = |s: &str| {
             if crlf {
                 s.replace("\r\n", "\n").replace('\n', "\r\n")
@@ -109,6 +123,7 @@ fn search(
         None
     };
     let mut walk = WalkDir::new(path).max_open(8);
+    let mut buffer = String::new();
     if name == "ls" {
         walk = walk.min_depth(1).max_depth(1)
     }
@@ -136,23 +151,25 @@ fn search(
             let Ok(file) = fs::File::open(entry) else {
                 continue;
             };
-            for (i, line) in BufReader::new(file.take(4 << 20)).lines().enumerate() {
+            let mut reader = BufReader::new(file.take(4 << 20));
+            for i in 0.. {
+                let Ok(Some(line)) = next_line(&mut reader, &mut buffer) else {
+                    break;
+                };
                 if cancel.is_cancelled() || out.len() >= OUTPUT_CAP || count >= limit {
                     break;
                 }
-                let Ok(line) = line else { break };
                 if line.contains('\0') {
                     break;
                 }
-                if re.is_match(&line) {
-                    out.push_str(&format!(
-                        "{}:{}: {}\n",
-                        relative.display(),
-                        i + 1,
-                        line.chars().take(1024).collect::<String>()
-                    ));
+                if re.is_match(line) {
+                    let len = line.char_indices().nth(1024).map_or(line.len(), |(n, _)| n);
+                    writeln!(out, "{}:{}: {}", relative.display(), i + 1, &line[..len]).unwrap();
                     count += 1;
                 }
+            }
+            if buffer.capacity() > OUTPUT_CAP {
+                buffer = String::new();
             }
         } else if entry != path {
             out.push_str(&relative.to_string_lossy());
@@ -199,7 +216,12 @@ pub(crate) fn run(
             let file = fs::File::open(path).map_err(err)?;
             let start = args["offset"].as_u64().unwrap_or(1).saturating_sub(1) as usize;
             let mut out = String::new();
-            for (n, line) in BufReader::new(file.take(32 << 20)).lines().enumerate() {
+            let mut reader = BufReader::new(file.take(32 << 20));
+            let mut buffer = String::new();
+            for n in 0.. {
+                let Some(line) = next_line(&mut reader, &mut buffer).transpose() else {
+                    break;
+                };
                 if cancel.is_cancelled() {
                     return Err("已停止".into());
                 }
@@ -216,7 +238,7 @@ pub(crate) fn run(
                     out.push_str(&format!("\n[输出已截断，下一段从第 {} 行开始]", n + 1));
                     break;
                 }
-                out.push_str(&line);
+                out.push_str(line);
                 out.push('\n');
             }
             Ok(out)

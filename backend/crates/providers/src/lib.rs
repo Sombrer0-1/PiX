@@ -118,12 +118,19 @@ impl Client {
             if size > 16 * 1024 * 1024 {
                 return Err(Fault::new("LIMIT", "模型响应超过上限。"));
             }
-            for part in chunk.split_inclusive(|&b| b == b'\n') {
-                line.extend_from_slice(part);
-                if !line.ends_with(b"\n") {
+            let mut parts = chunk.split_inclusive(|&b| b == b'\n').peekable();
+            while let Some(part) = parts.next() {
+                if !part.ends_with(b"\n") {
+                    line.extend_from_slice(part);
                     continue;
                 }
-                let data = line.trim_ascii();
+                let bytes = if line.is_empty() {
+                    part
+                } else {
+                    line.extend_from_slice(part);
+                    &line
+                };
+                let data = bytes.trim_ascii();
                 if data.starts_with(b":")
                     || data.starts_with(b"event:")
                     || data.starts_with(b"id:")
@@ -132,10 +139,25 @@ impl Client {
                     is_sse = true;
                 } else if let Some(payload) = data.strip_prefix(b"data:") {
                     is_sse = true;
-                    if !event.is_empty() {
-                        event.push(b'\n');
+                    let payload = payload.trim_ascii_start();
+                    if event.is_empty()
+                        && !payload.is_empty()
+                        && parts
+                            .next_if(|next| next.ends_with(b"\n") && next.trim_ascii().is_empty())
+                            .is_some()
+                    {
+                        // A complete, single-line event is already contiguous in the chunk.
+                        decoder.receive(payload, p.model)?;
+                        if notified != decoder.text.len() {
+                            update(&decoder.text);
+                            notified = decoder.text.len();
+                        }
+                    } else {
+                        if !event.is_empty() {
+                            event.push(b'\n');
+                        }
+                        event.extend_from_slice(payload);
                     }
-                    event.extend_from_slice(payload.trim_ascii_start());
                 } else if data.is_empty() && !event.is_empty() {
                     decoder.receive(&event, p.model)?;
                     if notified != decoder.text.len() {
@@ -144,7 +166,7 @@ impl Client {
                     }
                     event.clear();
                 } else if !is_sse {
-                    json_body.extend_from_slice(&line);
+                    json_body.extend_from_slice(bytes);
                 }
                 line.clear();
             }
@@ -154,8 +176,12 @@ impl Client {
             is_sse = true;
         }
         if !is_sse {
-            json_body.extend_from_slice(&line);
-            decoder.receive(&json_body, p.model)?;
+            if json_body.is_empty() {
+                decoder.receive(&line, p.model)?;
+            } else {
+                json_body.extend_from_slice(&line);
+                decoder.receive(&json_body, p.model)?;
+            }
         } else if !event.is_empty() {
             decoder.receive(&event, p.model)?;
         }

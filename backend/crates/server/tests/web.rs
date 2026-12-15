@@ -403,10 +403,39 @@ async fn auth_origin_limits_and_socket_revocation() {
     req.headers_mut().insert("origin", s.url.parse().unwrap());
     req.headers_mut()
         .insert("cookie", s.cookie.parse().unwrap());
-    let (mut ws, _) = connect_async(req).await.unwrap();
+    let (mut ws, _) = connect_async(req.clone()).await.unwrap();
+    let (mut other, _) = connect_async(req).await.unwrap();
     let ready: Value =
         serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
     assert_eq!(ready["type"], "ready");
+    let joined: Value =
+        serde_json::from_str(other.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(joined, ready);
+    let mut seq = ready["seq"].as_u64().unwrap();
+    s.queue(vec![answer("两行\n带引号\"")]);
+    s.api("/api/command", s.prompt("stream", None, vec![]), 202)
+        .await;
+    timeout(Duration::from_secs(8), async {
+        loop {
+            let frame = ws.next().await.unwrap().unwrap();
+            assert!(matches!(frame, Message::Text(_)));
+            assert_eq!(frame, other.next().await.unwrap().unwrap());
+            let event: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+            seq += 1;
+            assert_eq!(event["type"], "run");
+            assert_eq!(event["bootId"], ready["bootId"]);
+            assert_eq!(event["sessionId"], s.session);
+            assert_eq!(event["seq"], seq);
+            if event["run"]["phase"] == "completed" {
+                assert_eq!(event["run"]["answer"], "两行\n带引号\"");
+                assert!(event["usage"].is_object());
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(s.state().await["seq"], seq);
     s.api("/api/logout", json!({}), 200).await;
     let close = timeout(Duration::from_secs(2), ws.next())
         .await

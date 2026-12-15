@@ -5,6 +5,56 @@ use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
+#[test]
+fn catalog_index_keeps_every_model_in_order_with_exact_metadata() {
+    let catalog: Vec<Value> = serde_json::from_str(include_str!("models.json")).unwrap();
+    let mut config = Config::default();
+    for model in &catalog {
+        config.auth[model["provider"].as_str().unwrap()] = json!({"key":"fixture"});
+    }
+    let registry = Registry::new(&config);
+    assert_eq!(registry.available.len(), catalog.len());
+    assert!(
+        registry
+            .available
+            .windows(2)
+            .all(|pair| { (&pair[0].provider, &pair[0].id) < (&pair[1].provider, &pair[1].id) })
+    );
+    for model in catalog {
+        let provider = model["provider"].as_str().unwrap();
+        let id = model["id"].as_str().unwrap();
+        let active = registry.find(provider, id).unwrap();
+        assert_eq!(active.metadata, model);
+    }
+}
+
+#[test]
+fn scopes_overrides_fallback_and_credentials_survive_refresh() {
+    let mut config = Config {
+        providers: json!({"sample":{"api":"openai-completions","baseUrl":"http://127.0.0.1:9",
+            "models":[{"id":"B"},{"id":"a","cost":{"input":42}},{"id":"a","cost":{"output":12}}],
+            "modelOverrides":{"B":{"api":"unsupported"},"a":{"cost":{"output":20}}}}}),
+        auth: json!({"sample":{"key":"fixture"}}),
+        preferences: json!({"enabledModels":["  SAMPLE/*A:HIGH "]}),
+        ..Config::default()
+    };
+    let registry = Registry::new(&config);
+    assert_eq!(registry.available.len(), 1);
+    let model = registry.find("sample", "a").unwrap();
+    assert_eq!(model.metadata["cost"], json!({"input":42,"output":20}));
+    assert!(registry.find("sample", "A").is_none());
+    let mut next = config.clone();
+    next.preferences["executionMode"] = json!("approval");
+    assert!(registry.matches_config(&config, &next));
+    next.auth["sample"]["key"] = json!("rotated");
+    assert!(!registry.matches_config(&config, &next));
+    next = config.clone();
+    next.providers["sample"]["apiKey"] = json!("fixture");
+    assert!(!registry.matches_config(&config, &next));
+    config.preferences["enabledModels"] = json!(["B"]);
+    assert!(Registry::new(&config).find("sample", "a").is_some());
+}
+
 fn fixture(api: &str, address: &str) -> Arc<Model> {
     let cfg = Config {
         providers: json!({"local":{"baseUrl":address,"api":api,"apiKey":"test-only",
@@ -135,6 +185,127 @@ fn frames(api: &str) -> Vec<Value> {
             json!({"candidates":[{"content":{"parts":[{"functionCall":{"id":"call","name":"read","args":{"path":"file"}},"thoughtSignature":"sig"}]},"finishReason":"STOP"}],
                 "usageMetadata":{"promptTokenCount":12,"cachedContentTokenCount":2,"candidatesTokenCount":1}}),
         ],
+    }
+}
+
+#[test]
+fn borrowed_deltas_match_full_decoder_for_mixed_events_and_failures() {
+    for (api, mut chunks) in [
+        (
+            "openai-completions",
+            vec![
+                json!({"choices":[{"delta":{"content":"好","reasoning_content":"","reasoning":"thought"},"finish_reason":null}]}),
+                json!({"choices":[{"delta":{"content":"\n\"quoted\"","reasoning_text":"more"}}]}),
+                json!({"choices":[{"delta":{"content":"done"},"usage":{"prompt_tokens":42},"finish_reason":"stop"}]}),
+            ],
+        ),
+        (
+            "openai-responses",
+            vec![
+                json!({"type":"response.output_text.delta","delta":"hello"}),
+                json!({"type":"response.output_text.delta","delta":"\nworld"}),
+                json!({"type":"response.completed","response":{"usage":{"input_tokens":40}}}),
+            ],
+        ),
+        (
+            "anthropic-messages",
+            vec![
+                json!({"type":"content_block_delta","delta":{"text":"hi","thinking":"think","signature":"sig"}}),
+                json!({"type":"content_block_delta","delta":{"text":"\nworld"}}),
+                json!({"type":"message_stop","usage":{"output_tokens":42}}),
+            ],
+        ),
+    ] {
+        let model = fixture(api, "http://127.0.0.1:9");
+        let mut delta = stream::Decoder::default();
+        let mut full = stream::Decoder::default();
+        for chunk in &chunks {
+            delta
+                .receive(&serde_json::to_vec(chunk).unwrap(), &model)
+                .unwrap();
+            full.receive(&serde_json::to_vec(&[chunk]).unwrap(), &model)
+                .unwrap();
+        }
+        let expected = full.finish(&model).unwrap();
+        let actual = delta.finish(&model).unwrap();
+        assert_eq!(actual.message, expected.message);
+        assert_eq!(actual.usage, expected.usage);
+        assert_eq!(actual.limited, expected.limited);
+        chunks[0]["error"] = json!({"message":"error"});
+        let mut decoder = stream::Decoder::default();
+        assert_eq!(
+            decoder
+                .receive(&serde_json::to_vec(&chunks[0]).unwrap(), &model)
+                .unwrap_err()
+                .code,
+            "MODEL_ERROR"
+        );
+    }
+}
+
+#[test]
+fn projected_history_preserves_images_tool_data_and_private_fields() {
+    let history = vec![
+        json!({"role":"user","content":"question","images":[{"mimeType":"image/png","data":"QQ=="}]}),
+        json!({"role":"assistant","model":"fake","provider":"local","content":"text","reasoning":"thought",
+            "signature":"sig","encrypted":[{"type":"reasoning","encrypted_content":"data"}],
+            "calls":[{"id":"one","name":"read","arguments":{"path":"a"},"signature":"signature"}]}),
+        json!({"role":"tool","id":"one","name":"read","content":"output","error":true}),
+        json!({"role":"user","content":"continue"}),
+    ];
+    for api in [
+        "openai-completions",
+        "openai-responses",
+        "anthropic-messages",
+        "google-generative-ai",
+    ] {
+        let model = fixture(api, "http://127.0.0.1:9");
+        let (req, body) = wire(&model, &history, "low");
+        assert_eq!(
+            req.body().unwrap().as_bytes().unwrap(),
+            serde_json::to_vec(&body).unwrap()
+        );
+        match api {
+            "openai-completions" => {
+                assert_eq!(
+                    body["messages"][1]["content"][1]["image_url"]["url"],
+                    "data:image/png;base64,QQ=="
+                );
+                assert_eq!(body["messages"][2]["reasoning_content"], "thought");
+                assert_eq!(
+                    body["messages"][3],
+                    json!({"role":"tool","content":"output","tool_call_id":"one"})
+                );
+            }
+            "openai-responses" => {
+                assert_eq!(
+                    body["input"][0]["content"][1]["image_url"],
+                    "data:image/png;base64,QQ=="
+                );
+                assert_eq!(body["input"][1], history[1]["encrypted"][0]);
+                assert_eq!(body["input"][4]["output"], "output");
+            }
+            "anthropic-messages" => {
+                assert_eq!(body["messages"][0]["content"][1]["source"]["data"], "QQ==");
+                assert_eq!(body["messages"][1]["content"][0]["thinking"], "thought");
+                assert_eq!(body["messages"][2]["content"][0]["is_error"], true);
+                assert_eq!(body["messages"][2]["content"][1]["text"], "continue");
+            }
+            _ => {
+                assert_eq!(
+                    body["contents"][0]["parts"][1]["inlineData"]["mimeType"],
+                    "image/png"
+                );
+                assert_eq!(
+                    body["contents"][1]["parts"][1]["thoughtSignature"],
+                    "signature"
+                );
+                assert_eq!(
+                    body["contents"][2]["parts"][0]["functionResponse"]["response"]["result"],
+                    "output"
+                );
+            }
+        }
     }
 }
 

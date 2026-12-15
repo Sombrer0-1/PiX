@@ -102,16 +102,17 @@ fn model_image(
     }
     let limit = budget.min(3_538_944) as usize; // 4.5 MiB after base64
     let encoded = |mime: &str, buf: &[u8]| {
-        (
-            json!({"mimeType":mime,"data":STANDARD.encode(buf)}),
-            buf.len() as u64,
-        )
+        let mut image = json!({"mimeType":mime});
+        image["data"] = Value::String(STANDARD.encode(buf));
+        (image, buf.len() as u64)
     };
     if policy == ImagePolicy::Original || (w <= 2000 && h <= 2000 && bytes.len() <= limit) {
+        drop(decoder);
         return Some(encoded(mime, &bytes));
     }
     let orientation = decoder.orientation().ok()?;
     let mut picture = DynamicImage::from_decoder(decoder).ok()?;
+    drop(bytes);
     picture.apply_orientation(orientation);
     if w > 2000 || h > 2000 {
         picture = picture.thumbnail(2000, 2000)
@@ -207,25 +208,29 @@ impl Disk {
         } else {
             UPLOAD_LIMIT
         };
-        let mut header = Vec::new();
+        let mut image = None;
         let mut size = 0u64;
         let mut buf = vec![0u8; 64 << 10];
+        let mut filled = 0;
         loop {
             let n = tokio::select! {
                 _=cancel.cancelled()=>return Err(Fault::new("INTERRUPTED","已取消。")),
-                n=reader.read(&mut buf)=>n.map_err(|_|invalid())?
+                n=reader.read(&mut buf[filled..])=>n.map_err(|_|invalid())?
             };
-            if n == 0 {
-                break;
-            }
             size += n as u64;
             if size > limit {
                 return Err(large());
             }
-            if header.len() < 4096 {
-                header.extend_from_slice(&buf[..n.min(4096 - header.len())]);
+            // Coalesce short network reads into one disk write using the existing buffer.
+            filled += n;
+            if filled == buf.len() || n == 0 {
+                image.get_or_insert_with(|| image_type(&buf[..filled.min(4096)]).is_some());
+                writer.write_all(&buf[..filled]).await.map_err(storage)?;
+                filled = 0;
             }
-            writer.write_all(&buf[..n]).await.map_err(storage)?;
+            if n == 0 {
+                break;
+            }
         }
         if let Some((path, before)) = &original {
             if size != before.len()
@@ -239,7 +244,7 @@ impl Disk {
         writer.flush().await.map_err(storage)?;
         writer.sync_all().await.map_err(storage)?;
         drop(writer);
-        let kind = if image_type(&header).is_some() {
+        let kind = if image == Some(true) {
             "image"
         } else if matches!(
             ext.as_str(),
@@ -296,11 +301,12 @@ impl Disk {
         check_dir(&self.files)?;
         check_dir(&parent).map_err(|_| missing())?;
         check_dir(&dir).map_err(|_| missing())?;
-        let raw = regular(&dir.join("meta.json"))?;
-        if raw.metadata().map_err(storage)?.len() > 8192 {
+        let (raw, meta) = regular(&dir.join("meta.json"))?;
+        if meta.len() > 8192 {
             return Err(invalid());
         }
-        let mut meta: Value = serde_json::from_reader(raw).map_err(storage)?;
+        let mut meta: Value =
+            serde_json::from_reader(std::io::BufReader::new(raw)).map_err(storage)?;
         let file = meta["file"].take();
         let name = file["name"]
             .as_str()
@@ -317,8 +323,8 @@ impl Disk {
             return Err(invalid());
         }
         let path = dir.join(format!("data.{}", extension(name)));
-        let reader = regular(&path)?;
-        if reader.metadata().map_err(storage)?.len() != size {
+        let (reader, meta) = regular(&path)?;
+        if meta.len() != size {
             return Err(invalid());
         }
         Ok(Record {
@@ -374,7 +380,7 @@ impl Disk {
                 && size <= 4 << 20
                 && size <= image_left;
             if is_text || image {
-                let mut data = Vec::with_capacity(size as usize);
+                let mut data = Vec::with_capacity(size as usize + 1);
                 reader
                     .take(size + 1)
                     .read_to_end(&mut data)
@@ -412,37 +418,47 @@ impl Disk {
     // Called with admission suspended and no active run. Unknown sessions may be corrupt.
     pub async fn sweep(&self, core: &dyn AgentCore) -> Result<()> {
         check_dir(&self.files)?;
-        let known: HashSet<_> = self.list().await?.into_iter().collect();
+        check_dir(&self.sessions)?;
+        let mut known: Option<HashSet<String>> = None;
         let mut dirs = fs::read_dir(&self.files).await.map_err(storage)?;
         while let Some(dir) = dirs.next_entry().await.map_err(storage)? {
-            let id = dir.file_name().to_string_lossy().to_string();
+            let id = dir.file_name().to_string_lossy().into_owned();
             if segment(&id).is_err() || check_dir(&dir.path()).is_err() {
                 continue;
             }
-            let refs = if known.contains(&id) {
-                let Ok(ids) = core.references(&id).await else {
-                    continue;
-                };
-                ids.into_iter().collect()
-            } else {
-                HashSet::new()
-            };
+            let mut refs: Option<HashSet<String>> = None;
             let Ok(mut entries) = fs::read_dir(dir.path()).await else {
                 continue;
             };
             while let Ok(Some(item)) = entries.next_entry().await {
-                let name = item.file_name().to_string_lossy().to_string();
                 let Ok(stat) = fs::symlink_metadata(item.path()).await else {
                     continue;
                 };
                 if !stat.is_dir()
-                    || refs.contains(&name)
                     || !stat
                         .modified()
                         .ok()
                         .and_then(|t| t.elapsed().ok())
                         .is_some_and(|a| a > TTL)
                 {
+                    continue;
+                }
+                // A session with only fresh uploads never needs to be replayed for cleanup.
+                if refs.is_none() {
+                    if known.is_none() {
+                        known = Some(self.list().await?.into_iter().map(|s| s.id).collect());
+                    }
+                    refs = Some(if known.as_ref().unwrap().contains(&id) {
+                        let Ok(ids) = core.references(&id).await else {
+                            break;
+                        };
+                        ids.into_iter().collect()
+                    } else {
+                        HashSet::new()
+                    });
+                }
+                let name = item.file_name().to_string_lossy().into_owned();
+                if refs.as_ref().unwrap().contains(&name) {
                     continue;
                 }
                 if name.starts_with(".part-") || self.record(&id, &name).is_ok() {

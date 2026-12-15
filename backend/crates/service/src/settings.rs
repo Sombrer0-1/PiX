@@ -1,7 +1,11 @@
 use super::{Host, busy, invalid, protocol, stale, unavailable};
 use agent_api::{Config, Fault, Result};
 use serde_json::{Value, json};
-use std::{collections::HashSet, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 use storage::Change;
 use url::Url;
 
@@ -114,13 +118,26 @@ fn address(value: &str) -> Result<String> {
     Ok(url.as_str().trim_end_matches('/').to_owned())
 }
 
+fn model_index(provider: &Value) -> HashMap<&str, &Value> {
+    let mut index = HashMap::new();
+    if let Some(models) = provider["models"].as_array() {
+        for model in models {
+            if let Some(id) = model["id"].as_str() {
+                // Preserve first-match lookup for existing files with duplicate IDs.
+                index.entry(id).or_insert(model);
+            }
+        }
+    }
+    index
+}
+
 fn merge(mut incoming: Value, prev: &Value) -> Result<Value> {
     if !incoming.is_object() {
         return Err(invalid());
     }
     let obj = incoming.as_object_mut().unwrap();
     if let Some(url) = obj.get_mut("baseUrl") {
-        *url = json!(address(url.as_str().ok_or_else(invalid)?)?);
+        *url = Value::String(address(url.as_str().ok_or_else(invalid)?)?);
     }
     if let Some(old) = prev.as_object() {
         for (k, v) in old {
@@ -149,8 +166,9 @@ fn merge(mut incoming: Value, prev: &Value) -> Result<Value> {
         headers.retain(|_, v| v.as_str().is_some_and(|s| !s.is_empty()));
     }
     if let Some(models) = obj.get_mut("models").and_then(Value::as_array_mut) {
-        let mut names = HashSet::new();
+        let mut names = HashSet::with_capacity(models.len());
         let old = prev["models"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        let by_id = model_index(prev);
         for m in models.iter_mut() {
             let id = m["id"]
                 .as_str()
@@ -159,7 +177,7 @@ fn merge(mut incoming: Value, prev: &Value) -> Result<Value> {
             if !names.insert(id.to_owned()) {
                 return Err(invalid());
             }
-            let prior = old.iter().find(|v| v["id"] == id).unwrap_or(&Value::Null);
+            let prior = by_id.get(id).copied().unwrap_or(&Value::Null);
             *m = merge(m.take(), prior)?;
         }
         models.extend(
@@ -178,27 +196,25 @@ fn merge(mut incoming: Value, prev: &Value) -> Result<Value> {
 
 // Check effective destinations after merging. Overrides and individual models may
 // supersede the provider URL, including by removing an old override entirely.
-fn endpoint<'a>(provider: &'a Value, id: Option<&str>) -> (Option<String>, [&'a Value; 3]) {
+fn endpoint<'a>(
+    provider: &'a Value,
+    models: &HashMap<&str, &'a Value>,
+    id: Option<&str>,
+) -> (Option<&'a str>, [&'a Value; 3]) {
     let model = id
-        .and_then(|name| {
-            provider["models"]
-                .as_array()?
-                .iter()
-                .find(|m| m["id"] == name)
-        })
+        .and_then(|name| models.get(name).copied())
         .unwrap_or(&Value::Null);
     let patch = id
         .map(|name| &provider["modelOverrides"][name])
         .unwrap_or(&Value::Null);
     let layers = [patch, model, provider];
-    let url = layers
-        .iter()
-        .find_map(|v| v["baseUrl"].as_str())
-        .and_then(|s| address(s).ok());
+    let url = layers.iter().find_map(|v| v["baseUrl"].as_str());
     (url, layers)
 }
 
 fn check_destinations(next: &Value, prev: &Value, masked_key: bool) -> Result<()> {
+    let current = model_index(next);
+    let previous = model_index(prev);
     let models = next["models"]
         .as_array()
         .into_iter()
@@ -209,9 +225,9 @@ fn check_destinations(next: &Value, prev: &Value, masked_key: bool) -> Result<()
         .into_iter()
         .flat_map(|o| o.keys().map(String::as_str));
     for id in std::iter::once(None).chain(models.chain(overrides).map(Some)) {
-        let (url, layers) = endpoint(next, id);
-        let (old, prior) = endpoint(prev, id);
-        if url == old {
+        let (url, layers) = endpoint(next, &current, id);
+        let (old, prior) = endpoint(prev, &previous, id);
+        if url == old || url.and_then(|s| address(s).ok()) == old.and_then(|s| address(s).ok()) {
             continue;
         }
         let reused = layers.iter().zip(prior).any(|(a, b)| {
@@ -350,6 +366,7 @@ async fn probe(config: &Config, core: &dyn agent_api::AgentCore, input: &Value) 
     }
     let bad = || Fault::new("BAD_CONFIG", "无法识别模型列表，请手动添加。");
     let doc: Value = serde_json::from_slice(&bytes).map_err(|_| bad())?;
+    drop(bytes);
     let mut models = Vec::new();
     let mut seen = HashSet::new();
     for row in doc["data"].as_array().ok_or_else(bad)? {
@@ -379,13 +396,18 @@ async fn probe(config: &Config, core: &dyn agent_api::AgentCore, input: &Value) 
         }
         models.push(info);
     }
-    Ok(json!({"models":models}))
+    let mut result = json!({});
+    result["models"] = Value::Array(models);
+    Ok(result)
 }
 
 impl Host {
-    pub async fn settings(&self, input: Value) -> Result<Value> {
+    pub async fn settings(&self, mut input: Value) -> Result<Value> {
         protocol::validate(&input, "SettingsCommand")?;
-        let op = input["type"].as_str().ok_or_else(invalid)?;
+        let Value::String(kind) = input["type"].take() else {
+            return Err(invalid());
+        };
+        let op = kind.as_str();
         if op == "fetch_provider_models" {
             let cfg = self.config.read().unwrap().clone();
             return probe(&cfg, self.core.as_ref(), &input).await;
@@ -397,10 +419,16 @@ impl Host {
         let config = || self.config.read().unwrap();
         match op {
             "get_custom_providers" => {
-                return Ok(json!({"providers":public_providers(config().providers.clone())}));
+                let mut result = json!({});
+                result["providers"] = public_providers(config().providers.clone());
+                return Ok(result);
             }
             "get_auth_status" => return Ok(self.core.auth_status()),
-            "get_available_models" => return Ok(json!({"models":self.core.models()})),
+            "get_available_models" => {
+                let mut result = json!({});
+                result["models"] = Value::Array(self.core.models());
+                return Ok(result);
+            }
             "get_preferences" => return Ok(config().preferences.clone()),
             _ => {}
         }
@@ -435,10 +463,10 @@ impl Host {
                 Change::Auth { provider, key }
             }
             "set_custom_providers" => Change::Providers(merge_providers(
-                input["providers"].clone(),
+                input["providers"].take(),
                 &config().providers,
             )?),
-            "save_preferences" => Change::Preferences(input["changes"].clone()),
+            "save_preferences" => Change::Preferences(input["changes"].take()),
             "set_model" => {
                 self.core
                     .set_model(
@@ -461,7 +489,7 @@ impl Host {
             }
             _ => return Err(invalid()),
         };
-        let cfg = self.store.update(change).await?;
+        let cfg = Arc::new(self.store.update(change).await?);
         self.core.configure(cfg.clone())?;
         *self.config.write().unwrap() = cfg;
         self.refresh();

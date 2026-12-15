@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::{
@@ -16,13 +16,29 @@ use tokio::{
 struct Memory {
     rows: Mutex<BTreeMap<String, Vec<Value>>>,
     fail: AtomicBool,
+    loads: AtomicUsize,
+    identity: AtomicU64,
 }
 #[async_trait]
 impl Storage for Memory {
-    async fn list(&self) -> Result<Vec<String>> {
-        Ok(self.rows.lock().unwrap().keys().cloned().collect())
+    async fn list(&self) -> Result<Vec<SessionFile>> {
+        Ok(self
+            .rows
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(id, entries)| SessionFile {
+                id: id.clone(),
+                revision: Some(SessionRevision {
+                    modified: std::time::UNIX_EPOCH,
+                    len: entries.len() as u64,
+                    identity: [self.identity.load(Ordering::Relaxed), 0, 0, 0],
+                }),
+            })
+            .collect())
     }
     async fn load(&self, id: &str) -> Result<Vec<Value>> {
+        self.loads.fetch_add(1, Ordering::Relaxed);
         self.rows
             .lock()
             .unwrap()
@@ -30,7 +46,7 @@ impl Storage for Memory {
             .cloned()
             .ok_or_else(|| Fault::new("NOT_FOUND", "missing"))
     }
-    async fn append(&self, id: &str, entry: Value) -> Result<()> {
+    async fn append(&self, id: &str, entry: Value) -> Result<Value> {
         if self.fail.load(Ordering::Relaxed) {
             return Err(Fault::new("STORAGE", "write failed"));
         }
@@ -39,12 +55,89 @@ impl Storage for Memory {
             .unwrap()
             .entry(id.into())
             .or_default()
-            .push(entry);
-        Ok(())
+            .push(entry.clone());
+        Ok(entry)
     }
     async fn publish(&self, _: &str, _: &Path, _: CancellationToken) -> Result<Value> {
         Ok(json!({"name":"test.txt","kind":"text","id":"result","size":42,"source":"result"}))
     }
+}
+
+#[tokio::test]
+async fn listing_caches_only_valid_revisions_and_never_replaces_open_or_reference_checks() {
+    let store = Arc::new(Memory::default());
+    let core = create(
+        Config {
+            mock: true,
+            ..Default::default()
+        },
+        store.clone(),
+    )
+    .await
+    .unwrap();
+    let records = vec![
+        json!({"type":"start","at":"1","v":1,"sessionId":"s","level":"off",
+            "run":{"id":"r","text":"title","phase":"running","inputs":[{"id":"input"}],"results":[]},
+            "message":{"role":"user","content":"request"}}),
+        json!({"type":"message","at":"2","message":{"role":"assistant","calls":[{"id":"c"}]},"answer":"A"}),
+        json!({"type":"message","at":"3","file":{"id":"result"},"message":{"role":"tool","id":"c","content":"attachment"}}),
+        json!({"type":"end","id":"r","at":"4","outcome":{"phase":"completed"}}),
+    ];
+    store.rows.lock().unwrap().insert("s".into(), records);
+    let first = core.sessions(None).await.unwrap();
+    assert_eq!(
+        first["sessions"][0],
+        json!({"id":"s","title":"title","created":"1","modified":"4"})
+    );
+    assert_eq!(core.sessions(None).await.unwrap(), first);
+    assert_eq!(store.loads.load(Ordering::Relaxed), 1);
+    assert_eq!(core.references("s").await.unwrap(), ["input", "result"]);
+    assert_eq!(store.loads.load(Ordering::Relaxed), 2);
+    store
+        .append("s", json!({"type":"rename","at":"5","name":"new"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        core.sessions(None).await.unwrap()["sessions"][0]["title"],
+        "new"
+    );
+    assert_eq!(store.loads.load(Ordering::Relaxed), 3);
+    store.rows.lock().unwrap().get_mut("s").unwrap()[4]["name"] = json!("alt");
+    store.identity.fetch_add(1, Ordering::Relaxed);
+    assert_eq!(
+        core.sessions(None).await.unwrap()["sessions"][0]["title"],
+        "alt"
+    );
+    assert_eq!(store.loads.load(Ordering::Relaxed), 4);
+    core.open(Some("s".into())).await.unwrap();
+    assert_eq!(store.loads.load(Ordering::Relaxed), 5);
+    core.with_runs(&mut |runs| {
+        assert_eq!(runs[0].view["answer"], "A");
+        assert_eq!(runs[0].view["results"][0]["id"], "result");
+        runs[0].json_len.set(42).unwrap();
+    });
+    core.with_runs(&mut |runs| assert_eq!(runs[0].json_len.get(), Some(&42)));
+    core.open(None).await.unwrap();
+    store
+        .append(
+            "s",
+            json!({"type":"message","at":"6","message":{"role":"tool"}}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(core.sessions(None).await.unwrap()["sessions"], json!([]));
+    assert_eq!(core.references("s").await.unwrap_err().code, "STORAGE");
+    assert_eq!(
+        core.open(Some("s".into())).await.unwrap_err().code,
+        "STORAGE"
+    );
+    // The same listed revision must be retried after an unsuccessful scan.
+    store.rows.lock().unwrap().get_mut("s").unwrap()[5] =
+        json!({"type":"rename","at":"6","name":"fixed"});
+    assert_eq!(
+        core.sessions(None).await.unwrap()["sessions"][0]["title"],
+        "fixed"
+    );
 }
 
 fn input(core: &dyn AgentCore, id: &str) -> AgentRequest {

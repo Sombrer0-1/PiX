@@ -25,3 +25,5 @@ windows-sys = "=0.61.2"
 
 [profile.release]
 strip = "debuginfo"
+lto = "fat"
+codegen-units = 1

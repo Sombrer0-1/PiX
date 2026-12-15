@@ -1,4 +1,5 @@
 use agent_api::{Fault, Result};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use uuid::Uuid;
@@ -34,7 +35,12 @@ impl Call {
         if !args.is_object() {
             return Err(malformed());
         }
-        Ok(json!({"id":self.id,"name":self.name,"arguments":args,"signature":self.signature}))
+        let mut call = json!({});
+        call["id"] = self.id.into();
+        call["name"] = self.name.into();
+        call["arguments"] = args;
+        call["signature"] = self.signature.into();
+        Ok(call)
     }
 }
 
@@ -54,10 +60,110 @@ fn string(v: &Value) -> &str {
     v.as_str().unwrap_or_default()
 }
 
+// Borrow simple text fragments directly from an SSE frame. Unit fields accept
+// only missing/null values. Any tool, usage, finish, escaped or unusual payload
+// goes through the full decoder below, including its existing error checks.
+#[derive(Deserialize)]
+struct ChatChunk<'a> {
+    #[serde(rename = "type")]
+    kind: Option<&'a str>,
+    #[serde(default, rename = "error")]
+    _error: (),
+    #[serde(default, rename = "usage")]
+    _usage: (),
+    #[serde(borrow)]
+    choices: [Choice<'a>; 1],
+}
+
+#[derive(Deserialize)]
+struct Choice<'a> {
+    #[serde(default, rename = "finish_reason")]
+    _finish: (),
+    #[serde(default, rename = "usage")]
+    _usage: (),
+    #[serde(borrow)]
+    delta: Delta<'a>,
+}
+
+#[derive(Deserialize)]
+struct Delta<'a> {
+    content: Option<&'a str>,
+    reasoning_content: Option<&'a str>,
+    reasoning: Option<&'a str>,
+    reasoning_text: Option<&'a str>,
+    #[serde(default, rename = "tool_calls")]
+    _calls: (),
+}
+
+#[derive(Deserialize)]
+struct Event<'a, D> {
+    #[serde(rename = "type")]
+    kind: &'a str,
+    #[serde(default, rename = "error")]
+    _error: (),
+    #[serde(default, rename = "usage")]
+    _usage: (),
+    delta: D,
+}
+
+#[derive(Deserialize)]
+struct BlockDelta<'a> {
+    text: Option<&'a str>,
+    thinking: Option<&'a str>,
+    signature: Option<&'a str>,
+    #[serde(default, rename = "partial_json")]
+    _partial: (),
+}
+
 impl Decoder {
     pub fn receive(&mut self, data: &[u8], model: &Model) -> Result<()> {
         if data == b"[DONE]" {
             return Ok(());
+        }
+        if data.trim_ascii_start().starts_with(b"{") {
+            match model.metadata["api"].as_str() {
+                Some("openai-completions") => {
+                    if let Ok(chunk) = serde_json::from_slice::<ChatChunk>(data)
+                        && chunk.kind != Some("error")
+                    {
+                        let delta = &chunk.choices[0].delta;
+                        self.text.push_str(delta.content.unwrap_or_default());
+                        if let Some(piece) = [
+                            delta.reasoning_content,
+                            delta.reasoning,
+                            delta.reasoning_text,
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .find(|s| !s.is_empty())
+                        {
+                            self.thinking.push_str(piece);
+                        }
+                        return Ok(());
+                    }
+                }
+                Some("openai-responses") => {
+                    if let Ok(event) = serde_json::from_slice::<Event<&str>>(data)
+                        && event.kind == "response.output_text.delta"
+                    {
+                        self.text.push_str(event.delta);
+                        return Ok(());
+                    }
+                }
+                Some("anthropic-messages") => {
+                    if let Ok(event) = serde_json::from_slice::<Event<BlockDelta>>(data)
+                        && event.kind == "content_block_delta"
+                    {
+                        self.text.push_str(event.delta.text.unwrap_or_default());
+                        self.thinking
+                            .push_str(event.delta.thinking.unwrap_or_default());
+                        self.signature
+                            .push_str(event.delta.signature.unwrap_or_default());
+                        return Ok(());
+                    }
+                }
+                _ => {}
+            }
         }
         let value: Value = serde_json::from_slice(data).map_err(|_| malformed())?;
         if let Some(items) = value.as_array() {
@@ -167,34 +273,34 @@ impl Decoder {
                 self.calls.entry(index).or_default().fragments = string(&v["arguments"]).into()
             }
             "response.completed" | "response.incomplete" | "response" => {
-                let obj = v.get("response").unwrap_or(v);
-                self.merge_usage(&obj["usage"]);
-                self.done = true;
-                self.limited = obj["status"] == "incomplete" || v["type"] == "response.incomplete";
-                if obj["status"] == "failed" {
-                    return Err(malformed());
+                self.complete_response(v)?
+            }
+            "response.failed" => return Err(malformed()),
+            _ if v["object"] == "response" => self.complete_response(v)?,
+            _ => {}
+        }
+        Ok(())
+    }
+    fn complete_response(&mut self, v: &Value) -> Result<()> {
+        let obj = v.get("response").unwrap_or(v);
+        self.merge_usage(&obj["usage"]);
+        self.done = true;
+        self.limited = obj["status"] == "incomplete" || v["type"] == "response.incomplete";
+        if obj["status"] == "failed" {
+            return Err(malformed());
+        }
+        let need_text = self.text.is_empty();
+        if let Some(items) = obj["output"].as_array() {
+            for (i, item) in items.iter().enumerate() {
+                if item["type"] == "function_call" {
+                    self.response_call(i as u64, item);
                 }
-                let need_text = self.text.is_empty();
-                if let Some(items) = obj["output"].as_array() {
-                    for (i, item) in items.iter().enumerate() {
-                        if item["type"] == "function_call" {
-                            self.response_call(i as u64, item);
-                        }
-                        if need_text && let Some(parts) = item["content"].as_array() {
-                            for part in parts {
-                                self.text.push_str(string(&part["text"]));
-                            }
-                        }
+                if need_text && let Some(parts) = item["content"].as_array() {
+                    for part in parts {
+                        self.text.push_str(string(&part["text"]));
                     }
                 }
             }
-            "response.failed" => return Err(malformed()),
-            _ if v["object"] == "response" => {
-                let mut copy = v.clone();
-                copy["type"] = json!("response");
-                return self.responses(&copy);
-            }
-            _ => {}
         }
         Ok(())
     }
@@ -310,7 +416,9 @@ impl Decoder {
                 .map(Call::into_json)
                 .collect::<Result<Vec<_>>>()?
         };
-        let mut message = json!({"role":"assistant","content":self.text,"calls":calls,"model":m.id,"provider":m.provider});
+        let mut message = json!({"role":"assistant","model":m.id,"provider":m.provider});
+        message["content"] = self.text.into();
+        message["calls"] = Value::Array(calls);
         if !self.thinking.is_empty() {
             message["reasoning"] = self.thinking.into();
         }

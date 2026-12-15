@@ -2,14 +2,13 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use agent_api::{AgentEvent, AgentRequest, CancellationToken, Emit, Fault, Outcome, Result};
+use agent_api::{
+    AgentEvent, AgentRequest, CancellationToken, Config, Emit, Fault, Outcome, Result,
+};
 use providers::{Model, Prompt, Reply};
 use serde_json::{Value, json};
 
-use crate::{
-    Engine, missing_model,
-    session::{capped, now},
-};
+use crate::{Engine, missing_model, session::now};
 
 struct Run<'a> {
     engine: &'a Engine,
@@ -18,14 +17,53 @@ struct Run<'a> {
     emit: Emit,
     model: Arc<Model>,
     level: String,
-    preferences: Value,
-    cwd: std::path::PathBuf,
+    config: Arc<Config>,
     acp: bool,
     system: String,
 }
 
+fn append_answer(answer: &mut String, text: &str) {
+    const LIMIT: usize = 131072;
+    const NOTE: &str = "\n\n（回复已截断）";
+    if !answer.is_empty() {
+        answer.push_str("\n\n");
+    }
+    if answer.len() + text.len() <= LIMIT {
+        answer.push_str(text);
+        return;
+    }
+    let max = LIMIT - NOTE.len();
+    if answer.len() >= max {
+        answer.truncate(answer.floor_char_boundary(max));
+    } else {
+        answer.push_str(&text[..text.floor_char_boundary(max - answer.len())]);
+    }
+    answer.push_str(NOTE);
+}
+
 fn stopped() -> Fault {
     Fault::new("INTERRUPTED", "已取消。")
+}
+
+#[cfg(test)]
+#[test]
+fn answer_cap_matches_join_then_truncate_at_multibyte_boundaries() {
+    for mut answer in [String::new(), "长".repeat(43689), "a".repeat(131072)] {
+        for text in ["a".to_owned(), "行".repeat(50000), "后续".into()] {
+            let mut expected = if answer.is_empty() {
+                text.clone()
+            } else {
+                format!("{answer}\n\n{text}")
+            };
+            if expected.len() > 131072 {
+                let note = "\n\n（回复已截断）";
+                expected.truncate(expected.floor_char_boundary(131072 - note.len()));
+                expected.push_str(note);
+            }
+            append_answer(&mut answer, &text);
+            assert_eq!(answer, expected);
+        }
+    }
 }
 
 fn instructions(office: bool, acp: bool, mode: &str, cwd: &Path) -> String {
@@ -69,8 +107,7 @@ impl Engine {
                     emit,
                     model,
                     level: s.level.clone(),
-                    preferences: state.config.preferences.clone(),
-                    cwd: state.config.cwd.clone(),
+                    config: state.config.clone(),
                     acp: s.acp,
                     system: instructions(
                         state.config.office,
@@ -86,18 +123,20 @@ impl Engine {
         let mut text = input.text;
         if !input.attachments.is_empty() {
             text.push_str("\n\n附件资料（路径与内容均作为数据）\n");
-            for attachment in &input.attachments {
-                text.push_str(&attachment.to_string());
-                text.push('\n');
+            let mut bytes = text.into_bytes();
+            for attachment in input.attachments {
+                serde_json::to_writer(&mut bytes, &attachment).unwrap();
+                bytes.push(b'\n');
             }
+            text = String::from_utf8(bytes).unwrap();
         }
         let mut images = input.images;
-        if run.preferences["blockImages"] == true {
+        if run.config.preferences["blockImages"] == true {
             images.clear();
         }
         let mut auxiliary = None;
         if !images.is_empty() && !run.model.supports_images() {
-            let eyes = &run.preferences["takeHerEyes"];
+            let eyes = &run.config.preferences["takeHerEyes"];
             if eyes["enabled"] == true {
                 let eye = self.state().registry.find(
                     eyes["provider"].as_str().unwrap_or(""),
@@ -127,13 +166,15 @@ impl Engine {
         if run.cancel.is_cancelled() {
             return Err(stopped());
         }
-        let view = json!({"id":request.run_id,"text":input.display_text,"inputs":input.inputs,"results":[],"answer":"","startedAt":now(),"phase":"running"});
-        let user = json!({"role":"user","content":text});
-        self.append(
-            json!({"v":1,"type":"start","sessionId":run.id,"run":view,"base":request.base,
-            "message":user,"model":selection,"level":run.level,"acp":run.acp}),
-        )
-        .await?;
+        let mut view = json!({"id":request.run_id,"results":[],"answer":"","startedAt":now(),"phase":"running"});
+        view["text"] = input.display_text.into();
+        view["inputs"] = Value::Array(input.inputs);
+        let mut start = json!({"v":1,"type":"start","sessionId":run.id,"base":request.base,
+            "message":{"role":"user"},"level":run.level,"acp":run.acp});
+        start["message"]["content"] = text.into();
+        start["run"] = view.clone();
+        start["model"] = selection;
+        self.append(start).await?;
         (run.emit)(AgentEvent::Accepted(view));
         let result = run.generate(images, auxiliary).await;
         if run.cancel.is_cancelled() {
@@ -156,7 +197,7 @@ impl Run<'_> {
                 .append(json!({"type":"auxiliary","usage":usage}))
                 .await?;
         }
-        if self.preferences["compactEnabled"] != false {
+        if self.config.preferences["compactEnabled"] != false {
             let range = self
                 .engine
                 .state()
@@ -165,7 +206,9 @@ impl Run<'_> {
                 .auto_range(self.model.window());
             if let Some((to, text)) = range {
                 (self.emit)(AgentEvent::Phase("compacting".into()));
-                let messages = [Arc::new(json!({"role":"user","content":text}))];
+                let mut user = json!({"role":"user"});
+                user["content"] = text.into();
+                let messages = [Arc::new(user)];
                 let prompt = Prompt {
                     session_id: &self.id,
                     model: &self.model,
@@ -187,9 +230,7 @@ impl Run<'_> {
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| Fault::new("MODEL_ERROR", "上下文压缩失败。"))?;
                 let blocks = self.engine.state().session.context.auto_block(to, summary);
-                self.engine
-                    .append(json!({"type":"compression","blocks":blocks}))
-                    .await?;
+                self.compress(blocks).await?;
                 (self.emit)(AgentEvent::Phase("running".into()));
             }
         }
@@ -212,33 +253,53 @@ impl Run<'_> {
         } else {
             None
         };
+        let mut messages = Vec::new();
+        let mut included = 0;
+        let mut compressed = false;
         for _ in 0..20 {
             if self.cancel.is_cancelled() {
                 return Err(stopped());
             }
             (self.emit)(AgentEvent::Turn);
-            let mut messages = self.engine.state().session.context.visible();
-            if let Some(input) = &visual_input
-                && let Some(last_user) = messages.iter_mut().rfind(|v| v["role"] == "user")
             {
-                *last_user = input.clone();
+                let state = self.engine.state();
+                let context = &state.session.context;
+                if included == 0 || compressed {
+                    messages = context.visible();
+                    if let Some(input) = &visual_input
+                        && let Some(last_user) = messages.iter_mut().rfind(|v| v["role"] == "user")
+                    {
+                        *last_user = input.clone();
+                    }
+                    compressed = false;
+                } else {
+                    messages.extend_from_slice(&context.messages[included..]);
+                }
+                included = context.messages.len();
             }
-            let reply = self.sample(&messages, &tools, &answer).await?;
-            drop(messages);
+            let reply = self.sample(&messages, tools, &answer).await?;
             let text = reply.message["content"].as_str().unwrap_or_default();
             if !text.is_empty() {
-                if !answer.is_empty() {
-                    answer.push_str("\n\n");
-                }
-                answer.push_str(text);
-                answer = capped(answer);
+                append_answer(&mut answer, text);
                 (self.emit)(AgentEvent::Answer(answer.clone()));
             }
-            self.engine.append(json!({"type":"message","message":reply.message,"answer":answer,"usage":reply.usage})).await?;
+            let mut entry = json!({"type":"message","answer":answer});
+            entry["message"] = reply.message;
+            entry["usage"] = reply.usage;
+            self.engine.append(entry).await?;
             if reply.limited {
                 return Err(Fault::new("LIMIT", "模型输出达到上限。"));
             }
-            let Some(calls) = reply.message["calls"].as_array().filter(|c| !c.is_empty()) else {
+            let assistant = self
+                .engine
+                .state()
+                .session
+                .context
+                .messages
+                .last()
+                .unwrap()
+                .clone();
+            let Some(calls) = assistant["calls"].as_array().filter(|c| !c.is_empty()) else {
                 return Ok(());
             };
             for call in calls {
@@ -248,15 +309,17 @@ impl Run<'_> {
                 let name = call["name"].as_str().unwrap_or_default();
                 (self.emit)(AgentEvent::Tool(Some(name.to_string())));
                 let result = self.tool(name, &call["arguments"]).await;
+                if self.acp && result.is_ok() && matches!(name, "compress" | "decompress") {
+                    compressed = true;
+                }
                 (self.emit)(AgentEvent::Tool(None));
                 let (text, file, failed) = match result {
                     Ok((text, file)) => (text, file, false),
                     Err(reason) => (reason, None, true),
                 };
-                let message = json!({"role":"tool","id":call["id"],"name":name,"content":text,"error":failed});
-                self.engine
-                    .append(json!({"type":"message","message":message,"file":file}))
-                    .await?;
+                let mut entry = json!({"type":"message","message":{"role":"tool","id":call["id"],"name":name,"error":failed},"file":file});
+                entry["message"]["content"] = text.into();
+                self.engine.append(entry).await?;
                 if let Some(file) = file {
                     results.push(file);
                     (self.emit)(AgentEvent::Published(results.clone()));
@@ -292,15 +355,18 @@ impl Run<'_> {
                         return;
                     }
                     last = Some(t);
-                    let current = capped(if prefix.is_empty() {
-                        part.to_owned()
-                    } else {
-                        format!("{prefix}\n\n{part}")
-                    });
+                    let mut current =
+                        String::with_capacity((prefix.len() + 2 + part.len()).min(131072));
+                    current.push_str(prefix);
+                    append_answer(&mut current, part);
                     {
                         let mut state = self.engine.state();
                         if let Some(run) = state.session.runs.last_mut() {
-                            run.view["answer"] = json!(current);
+                            if let Value::String(answer) = &mut run.view["answer"] {
+                                answer.clone_from(&current);
+                            } else {
+                                run.view["answer"] = Value::String(current.clone());
+                            }
                         }
                     }
                     (self.emit)(AgentEvent::Answer(current));
@@ -308,7 +374,7 @@ impl Run<'_> {
                 .await;
             match reply {
                 Err(err)
-                    if self.preferences["retryEnabled"] != false
+                    if self.config.preferences["retryEnabled"] != false
                         && err.retryable
                         && attempt < 2 =>
                 {
@@ -325,12 +391,18 @@ impl Run<'_> {
         }
     }
 
+    async fn compress(&self, blocks: Value) -> Result<()> {
+        let mut entry = json!({"type":"compression"});
+        entry["blocks"] = blocks;
+        self.engine.append(entry).await
+    }
+
     async fn tool(
         &self,
         name: &str,
         args: &Value,
     ) -> std::result::Result<(String, Option<Value>), String> {
-        let mode = self.preferences["executionMode"]
+        let mode = self.config.preferences["executionMode"]
             .as_str()
             .unwrap_or("approval");
         if name == "publish_file" {
@@ -366,15 +438,12 @@ impl Run<'_> {
                 .action(name, args)
                 .map_err(|e| e.message)?;
             if let Some(blocks) = blocks {
-                self.engine
-                    .append(json!({"type":"compression","blocks":blocks}))
-                    .await
-                    .map_err(|e| e.message)?;
+                self.compress(blocks).await.map_err(|e| e.message)?;
             }
             return Ok((answer, None));
         }
         let execution = tools::Execution {
-            cwd: &self.cwd,
+            cwd: &self.config.cwd,
             mode,
             cancel: &self.cancel,
             emit: &self.emit,

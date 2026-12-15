@@ -89,7 +89,9 @@ fn failure(fault: Fault) -> Response {
 }
 
 fn ok(status: StatusCode, data: Value) -> Response {
-    (status, Json(json!({"success":true,"data":data}))).into_response()
+    let mut envelope = json!({"success":true});
+    envelope["data"] = data;
+    (status, Json(envelope)).into_response()
 }
 
 pub async fn dispatch(State(app): State<Arc<App>>, request: Request) -> Response {
@@ -360,7 +362,10 @@ async fn route(app: Arc<App>, req: Request) -> Result<Response> {
                 .header(header::CONTENT_TYPE, "application/octet-stream")
                 .header(header::CONTENT_DISPOSITION, disposition)
                 .header(header::CONTENT_LENGTH, size)
-                .body(Body::from_stream(ReaderStream::new(stream.take(size))))
+                .body(Body::from_stream(ReaderStream::with_capacity(
+                    stream.take(size),
+                    size.clamp(4096, 65536) as usize,
+                )))
                 .map_err(|_| invalid());
         }
     };
@@ -416,7 +421,10 @@ async fn serve_static(root: Option<&Path>, path: &str, method: &Method) -> Resul
     let body = if *method == Method::HEAD {
         Body::empty()
     } else {
-        Body::from_stream(ReaderStream::new(file))
+        Body::from_stream(ReaderStream::with_capacity(
+            file,
+            size.clamp(4096, 65536) as usize,
+        ))
     };
     Response::builder()
         .header(header::CONTENT_TYPE, mime)
@@ -463,7 +471,7 @@ async fn websocket(app: Arc<App>, ticket: Ticket, mut ws: WebSocket) {
                 _=>return
             },
             event=feed.recv()=>match event{
-                Ok(frame)=>Message::Text(frame.to_string().into()),
+                Ok(frame)=>Message::Text(frame.try_into().expect("service frames are JSON")),
                 Err(_)=>break 1013
             }
         };

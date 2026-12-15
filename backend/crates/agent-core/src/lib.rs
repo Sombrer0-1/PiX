@@ -6,24 +6,31 @@ mod context;
 mod execution;
 mod session;
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use agent_api::{
     AgentCore, AgentRequest, CancellationToken, Config, Emit, Fault, IndexedRun, Outcome, Result,
-    Storage,
+    SessionRevision, Storage,
 };
 use async_trait::async_trait;
 use providers::{Client, Registry};
 use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;
 
-use session::{Session, now};
+use session::{Replay, Session, now};
+
+struct CachedRow {
+    revision: SessionRevision,
+    row: Value,
+}
 
 struct State {
-    config: Config,
+    config: Arc<Config>,
     registry: Registry,
     session: Session,
     pending_end: Option<Value>,
+    rows: HashMap<String, CachedRow>,
 }
 impl State {
     fn mode(&self) -> &str {
@@ -48,7 +55,11 @@ fn missing_model() -> Fault {
     Fault::new("MODEL_REQUIRED", "当前模型不可用，请选择已配置的模型。").retry()
 }
 
-pub async fn create(config: Config, storage: Arc<dyn Storage>) -> Result<Arc<dyn AgentCore>> {
+pub async fn create(
+    config: impl Into<Arc<Config>>,
+    storage: Arc<dyn Storage>,
+) -> Result<Arc<dyn AgentCore>> {
+    let config = config.into();
     let registry = Registry::new(&config);
     let session = Session::empty(&config, &registry);
     let engine = Engine {
@@ -59,12 +70,13 @@ pub async fn create(config: Config, storage: Arc<dyn Storage>) -> Result<Arc<dyn
             registry,
             session,
             pending_end: None,
+            rows: HashMap::new(),
         }),
         exclusive: AsyncMutex::new(()),
         input: tools::Input::default(),
     };
-    for id in engine.storage.list().await? {
-        if engine.open(Some(id)).await.is_ok() {
+    for file in engine.storage.list().await? {
+        if engine.open(Some(file.id)).await.is_ok() {
             break;
         }
     }
@@ -94,7 +106,7 @@ impl Engine {
             self.state().pending_end = None;
         }
         entry["at"] = json!(now());
-        self.storage.append(&session_id, entry.clone()).await?;
+        let entry = self.storage.append(&session_id, entry).await?;
         self.state().session.apply(entry)
     }
 
@@ -138,53 +150,77 @@ impl AgentCore for Engine {
     fn runs(&self) -> Vec<IndexedRun> {
         self.state().session.runs.clone()
     }
+    fn with_runs(&self, visit: &mut dyn FnMut(&[IndexedRun])) {
+        visit(&self.state().session.runs);
+    }
     async fn sessions(&self, before: Option<String>) -> Result<Value> {
         let list = self.storage.list().await?;
         let start = match before {
             None => 0,
             Some(id) => {
                 list.iter()
-                    .position(|s| s == &id)
+                    .position(|s| s.id == id)
                     .ok_or_else(|| Fault::new("STALE_HEAD", "对话列表已变更。").retry())?
                     + 1
             }
         };
         let mut rows = vec![];
-        for id in list.iter().skip(start).take(30) {
-            let active = {
-                let state = self.state();
-                (state.session.id == *id).then(|| state.session.row())
-            };
-            let row = match active {
-                Some(row) => row,
-                None => match self
-                    .storage
-                    .load(id)
-                    .await
-                    .and_then(|items| Session::restore(id, items))
+        for file in list.iter().skip(start).take(30) {
+            let id = &file.id;
+            {
+                let mut state = self.state();
+                if state.session.id == *id {
+                    rows.push(state.session.row());
+                    continue;
+                }
+                if let Some(cached) = state.rows.get(id)
+                    && Some(cached.revision) == file.revision
                 {
-                    Ok(session) => session.row(),
-                    Err(_) => continue,
-                },
+                    rows.push(cached.row.clone());
+                    continue;
+                }
+                state.rows.remove(id);
+            }
+            let Ok(session) = Session::restore(&*self.storage, id, Replay::Row).await else {
+                continue;
             };
+            let row = session.row();
+            if let Some(revision) = file.revision
+                && session.cacheable()
+            {
+                let mut state = self.state();
+                if state.rows.len() >= 120 {
+                    state.rows.clear();
+                }
+                state.rows.insert(
+                    id.clone(),
+                    CachedRow {
+                        revision,
+                        row: row.clone(),
+                    },
+                );
+            }
             rows.push(row);
         }
         let before = if list.len() > start + 30 {
-            Some(&list[start + 29])
+            Some(&list[start + 29].id)
         } else {
             None
         };
-        Ok(json!({"sessions":rows,"before":before}))
+        let mut page = json!({"before":before});
+        page["sessions"] = Value::Array(rows);
+        Ok(page)
     }
     async fn open(&self, target: Option<String>) -> Result<()> {
         let _guard = self.idle()?;
         let next = if let Some(id) = target {
-            let mut restored = Session::restore(&id, self.storage.load(&id).await?)?;
+            self.state().rows.remove(&id);
+            let mut restored = Session::restore(&*self.storage, &id, Replay::Full).await?;
             if restored.active() {
                 let entry = json!({"type":"end","id":restored.head(),"at":now(),"outcome":{
                     "phase":"interrupted","failure":Fault::new("INTERRUPTED","任务已中断，未自动重做。").retry()
                 }});
-                self.storage.append(&id, entry.clone()).await?;
+                let entry = self.storage.append(&id, entry).await?;
                 restored.apply(entry)?;
             }
             restored.reconcile(&self.state().registry);
@@ -212,7 +248,11 @@ impl AgentCore for Engine {
                 return Ok(state.session.refs());
             }
         }
-        Ok(Session::restore(session_id, self.storage.load(session_id).await?)?.refs())
+        Ok(
+            Session::restore(&*self.storage, session_id, Replay::References)
+                .await?
+                .refs(),
+        )
     }
     fn models(&self) -> Vec<Value> {
         self.state()
@@ -228,18 +268,27 @@ impl AgentCore for Engine {
     fn builtin_listing_allowed(&self, provider: &str, base_url: &str) -> bool {
         Registry::builtin_listing_allowed(provider, base_url)
     }
-    fn configure(&self, config: Config) -> Result<()> {
+    fn configure(&self, config: Arc<Config>) -> Result<()> {
         let _guard = self.idle()?;
-        let registry = Registry::new(&config);
+        let reusable = {
+            let state = self.state();
+            state.registry.matches_config(&state.config, &config)
+        };
+        let registry = (!reusable).then(|| Registry::new(&config));
         let mut state = self.state();
-        if state.session.selection.is_null() && state.session.runs.is_empty() {
-            let default = Session::empty(&config, &registry);
-            state.session.selection = default.selection;
-            state.session.level = default.level;
+        if let Some(registry) = registry {
+            state.registry = registry;
         }
-        state.session.reconcile(&registry);
+        let State {
+            session, registry, ..
+        } = &mut *state;
+        if session.selection.is_null() && session.runs.is_empty() {
+            let default = Session::empty(&config, registry);
+            session.selection = default.selection;
+            session.level = default.level;
+        }
+        session.reconcile(registry);
         state.config = config;
-        state.registry = registry;
         Ok(())
     }
     async fn set_model(&self, provider: String, id: String) -> Result<()> {
@@ -294,8 +343,8 @@ impl AgentCore for Engine {
             }
             run.view["answer"].clone()
         };
-        let mut entry =
-            json!({"type":"end","id":run_id,"answer":answer,"outcome":outcome,"at":now()});
+        let mut entry = json!({"type":"end","id":run_id,"outcome":outcome,"at":now()});
+        entry["answer"] = answer;
         let session = self.state().session.id.clone();
         if let Err(error) = self.storage.append(&session, entry.clone()).await {
             entry["outcome"] =

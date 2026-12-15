@@ -1,7 +1,8 @@
 //! Rust-only boundary between the conversation engine, the application and its disk adapter.
 //! JSON documents follow Web v1 for views, file references, usage, models and user input.
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::SystemTime;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -103,16 +104,46 @@ impl Outcome {
 pub struct IndexedRun {
     pub base: Option<String>,
     pub view: Value,
+    /// Serialized length of the final, immutable view. Leave empty while running.
+    pub json_len: OnceLock<usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionRevision {
+    pub modified: SystemTime,
+    pub len: u64,
+    /// Storage-specific file identity and change markers. The engine only
+    /// compares these for equality, never interpreting platform details.
+    pub identity: [u64; 4],
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionFile {
+    pub id: String,
+    /// For session list display only.
+    pub revision: Option<SessionRevision>,
 }
 
 #[async_trait]
 pub trait Storage: Send + Sync {
     /// Persisted session IDs, most recently appended first. No file extension.
-    async fn list(&self) -> Result<Vec<String>>;
+    async fn list(&self) -> Result<Vec<SessionFile>>;
     /// Read the ordered JSON records for an existing session.
     async fn load(&self, id: &str) -> Result<Vec<Value>>;
-    /// Append one JSON record durably, creating the file on first write.
-    async fn append(&self, id: &str, entry: Value) -> Result<()>;
+    /// Read in order, stopping on the first storage or visitor error.
+    async fn visit(
+        &self,
+        id: &str,
+        visit: &mut (dyn FnMut(Value) -> Result<()> + Send),
+    ) -> Result<()> {
+        for entry in self.load(id).await? {
+            visit(entry)?;
+        }
+        Ok(())
+    }
+    /// Append one JSON record durably, returning it for in-memory application.
+    /// Create the file on first write.
+    async fn append(&self, id: &str, entry: Value) -> Result<Value>;
     /// Copy a regular file and return a public FileRef.
     async fn publish(
         &self,
@@ -129,6 +160,11 @@ pub trait AgentCore: Send + Sync {
     fn usage(&self) -> Value;
     /// Oldest first, includes any accepted live run.
     fn runs(&self) -> Vec<IndexedRun>;
+    /// Visit the same runs while the engine may hold its state lock.
+    /// Keep the callback short and do not call back into the engine.
+    fn with_runs(&self, visit: &mut dyn FnMut(&[IndexedRun])) {
+        visit(&self.runs());
+    }
     async fn sessions(&self, before: Option<String>) -> Result<Value>;
     /// None creates a new session. Restore interrupted runs on opening an existing one.
     async fn open(&self, target: Option<String>) -> Result<()>;
@@ -144,7 +180,7 @@ pub trait AgentCore: Send + Sync {
         false
     }
     /// Apply a new settings snapshot. Only future sessions use changed defaults.
-    fn configure(&self, config: Config) -> Result<()>;
+    fn configure(&self, config: Arc<Config>) -> Result<()>;
     /// Current session only. Caller persists the resulting defaults after success.
     async fn set_model(&self, provider: String, id: String) -> Result<()>;
     async fn set_thinking(&self, level: String) -> Result<()>;

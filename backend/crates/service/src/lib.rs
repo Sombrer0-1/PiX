@@ -2,28 +2,47 @@
 mod protocol;
 mod settings;
 
+use std::collections::BTreeMap;
+use std::io::{self, Write};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use agent_api::{
-    AgentCore, AgentEvent, AgentRequest, CancellationToken, Config, Fault, Outcome, Result,
+    AgentCore, AgentEvent, AgentRequest, CancellationToken, Config, Fault, IndexedRun, Outcome,
+    Result,
 };
 use chrono::Utc;
 use serde_json::{Value, json};
 use storage::{ImagePolicy, WebStore};
 use tokio::sync::{Mutex as AsyncMutex, MutexGuard, Notify, broadcast, watch};
 use tokio::time::{Instant, sleep_until};
+use tokio_util::bytes::Bytes;
 use uuid::Uuid;
 
 pub use protocol::valid_id;
 
 const BUDGET: Duration = Duration::from_secs(600);
 const INPUT_WAIT: Duration = Duration::from_secs(1800);
+const PAGE_LIMIT: usize = 524288;
+
+// Match serde_json's exact escaping and number formatting without constructing a string.
+struct ByteCount(usize);
+
+impl Write for ByteCount {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 
 pub struct Host {
     core: Arc<dyn AgentCore>,
     store: Arc<dyn WebStore>,
-    config: RwLock<Config>,
+    config: RwLock<Arc<Config>>,
     admission: AsyncMutex<()>,
     feed: Mutex<Feed>,
     closing: CancellationToken,
@@ -33,7 +52,7 @@ pub struct Host {
 struct Feed {
     boot: String,
     seq: u64,
-    frames: broadcast::Sender<Arc<Value>>,
+    frames: broadcast::Sender<Bytes>,
     active: Option<Run>,
     // If the terminal write failed, show that failure until the session is reloaded.
     unsaved: Option<Value>,
@@ -90,18 +109,39 @@ fn failed(fault: Fault) -> Outcome {
 }
 
 impl Feed {
-    fn publish(&mut self, mut frame: Value) {
+    fn publish(&mut self, encode: impl FnOnce(&Self) -> Vec<u8>) {
         self.seq += 1;
-        frame["seq"] = json!(self.seq);
-        frame["bootId"] = json!(self.boot);
-        let _ = self.frames.send(Arc::new(frame));
+        if self.frames.receiver_count() != 0 {
+            let _ = self.frames.send(encode(self).into());
+        }
+    }
+
+    fn run_frame(&self, session: &str, view: &Value, pending: &Value, usage: &Value) -> Vec<u8> {
+        // Borrow large fields and share one immutable JSON payload across all subscribers.
+        let boot = Value::from(self.boot.as_str());
+        let seq = Value::from(self.seq);
+        let session = Value::from(session);
+        let kind = Value::from("run");
+        let mut fields = BTreeMap::from([
+            ("bootId", &boot),
+            ("pending", pending),
+            ("run", view),
+            ("seq", &seq),
+            ("sessionId", &session),
+            ("type", &kind),
+        ]);
+        if !usage.is_null() {
+            fields.insert("usage", usage);
+        }
+        serde_json::to_vec(&fields).unwrap()
     }
 
     fn notify(&mut self) {
-        if let Some(run) = &self.active
-            && !run.view.is_null()
-        {
-            self.publish(json!({"type":"run","sessionId":run.job.session,"run":run.view,"pending":run.pending}));
+        if self.active.as_ref().is_some_and(|run| !run.view.is_null()) {
+            self.publish(|feed| {
+                let run = feed.active.as_ref().unwrap();
+                feed.run_frame(&run.job.session, &run.view, &run.pending, &Value::Null)
+            });
         }
     }
 
@@ -136,11 +176,15 @@ impl Run {
 }
 
 impl Host {
-    pub fn new(core: Arc<dyn AgentCore>, store: Arc<dyn WebStore>, config: Config) -> Arc<Self> {
+    pub fn new(
+        core: Arc<dyn AgentCore>,
+        store: Arc<dyn WebStore>,
+        config: impl Into<Arc<Config>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             core,
             store,
-            config: RwLock::new(config),
+            config: RwLock::new(config.into()),
             admission: AsyncMutex::new(()),
             feed: Mutex::new(Feed {
                 boot: Uuid::new_v4().to_string(),
@@ -154,7 +198,7 @@ impl Host {
         })
     }
 
-    pub fn subscribe(&self) -> (Value, broadcast::Receiver<Arc<Value>>) {
+    pub fn subscribe(&self) -> (Value, broadcast::Receiver<Bytes>) {
         let feed = self.feed.lock().unwrap();
         (
             json!({"type":"ready","bootId":feed.boot,"seq":feed.seq}),
@@ -162,15 +206,27 @@ impl Host {
         )
     }
 
-    pub async fn file_guard(&self, session: &str) -> Result<MutexGuard<'_, ()>> {
+    async fn session_guard(&self, session: &str) -> Result<(MutexGuard<'_, ()>, Value)> {
         let guard = self.admission.lock().await;
         if self.closing.is_cancelled() {
             return Err(unavailable());
         }
-        if self.core.status()["sessionId"] != session {
+        let status = self.core.status();
+        if status["sessionId"] != session {
             return Err(stale());
         }
+        Ok((guard, status))
+    }
+
+    pub async fn file_guard(&self, session: &str) -> Result<MutexGuard<'_, ()>> {
+        let (guard, _) = self.session_guard(session).await?;
         Ok(guard)
+    }
+
+    fn read_runs<T>(&self, mut read: impl FnMut(&[IndexedRun]) -> T) -> T {
+        let mut result = None;
+        self.core.with_runs(&mut |runs| result = Some(read(runs)));
+        result.expect("AgentCore::with_runs must visit the run list")
     }
 
     pub async fn sweep(&self) -> Result<()> {
@@ -184,21 +240,22 @@ impl Host {
     pub async fn download_ref(&self, session: &str, id: &str) -> Result<Value> {
         let err = || Fault::new("NOT_FOUND", "没有这个文件。");
         let _guard = self.file_guard(session).await.map_err(|_| err())?;
-        let runs = self.core.runs();
         let feed = self.feed.lock().unwrap();
-        feed.active
-            .iter()
-            .map(|a| &a.view)
-            .chain(runs.iter().rev().map(|r| &r.view))
-            .flat_map(|v| {
-                ["inputs", "results"]
-                    .into_iter()
-                    .filter_map(|k| v[k].as_array())
-                    .flatten()
-            })
-            .find(|file| file["id"] == id)
-            .cloned()
-            .ok_or_else(err)
+        self.read_runs(|runs| {
+            feed.active
+                .iter()
+                .map(|a| &a.view)
+                .chain(runs.iter().rev().map(|r| &r.view))
+                .flat_map(|v| {
+                    ["inputs", "results"]
+                        .into_iter()
+                        .filter_map(|k| v[k].as_array())
+                        .flatten()
+                })
+                .find(|file| file["id"] == id)
+                .cloned()
+                .ok_or_else(err)
+        })
     }
 
     pub async fn sessions(&self, before: Option<String>) -> Result<Value> {
@@ -207,41 +264,63 @@ impl Host {
     }
 
     fn page(&self, feed: &Feed, before: Option<&str>) -> Result<Value> {
-        let mut runs = self.core.runs();
-        for view in feed
-            .unsaved
-            .iter()
-            .chain(feed.active.iter().map(|r| &r.view))
-            .filter(|v| v.is_object())
-        {
-            if let Some(row) = runs.iter_mut().rev().find(|r| r.view["id"] == view["id"]) {
-                row.view = view.clone()
+        self.read_runs(|runs| {
+            let end = if let Some(id) = before {
+                runs.iter()
+                    .position(|r| r.view["id"] == id)
+                    .ok_or_else(|| Fault::new("STALE_HEAD", "历史位置已失效。").retry())?
+            } else {
+                runs.len()
+            };
+            let overlays =
+                [feed.active.as_ref().map(|r| &r.view), feed.unsaved.as_ref()].map(|view| {
+                    let view = view.filter(|v| v.is_object())?;
+                    let pos = runs.iter().rposition(|r| r.view["id"] == view["id"])?;
+                    Some((pos, view))
+                });
+            let mut page = Vec::with_capacity(end.min(20));
+            // Count the brackets and separators from newest to oldest. The newest
+            // item must always fit by itself, even when its escaped JSON exceeds the limit.
+            let mut bytes = 1;
+            for (i, row) in runs[..end].iter().enumerate().rev().take(20) {
+                let overlay = overlays
+                    .iter()
+                    .flatten()
+                    .find_map(|&(pos, view)| (pos == i).then_some(view));
+                let view = overlay.unwrap_or(&row.view);
+                if end > 1 {
+                    let measure = || {
+                        let mut count = ByteCount(0);
+                        serde_json::to_writer(&mut count, view).unwrap();
+                        count.0
+                    };
+                    let len = if overlay.is_none()
+                        && matches!(
+                            view["phase"].as_str(),
+                            Some("completed" | "cancelled" | "failed" | "interrupted")
+                        ) {
+                        *row.json_len.get_or_init(measure)
+                    } else {
+                        measure()
+                    };
+                    bytes += len + 1;
+                    if bytes > PAGE_LIMIT && !page.is_empty() {
+                        break;
+                    }
+                }
+                page.push(view.clone());
+                if bytes >= PAGE_LIMIT {
+                    break;
+                }
             }
-        }
-        let end = if let Some(id) = before {
-            runs.iter()
-                .position(|r| r.view["id"] == id)
-                .ok_or_else(|| Fault::new("STALE_HEAD", "历史位置已失效。").retry())?
-        } else {
-            runs.len()
-        };
-        let mut start = end.saturating_sub(20);
-        let mut page: Vec<Value> = runs.drain(start..end).map(|r| r.view).collect();
-        let sizes: Vec<usize> = page.iter().map(|v| v.to_string().len() + 1).collect();
-        let mut bytes = sizes.iter().sum::<usize>() + 1;
-        let mut skip = 0;
-        while page.len() > skip + 1 && bytes > 524288 {
-            bytes -= sizes[skip];
-            skip += 1;
-        }
-        page.drain(..skip);
-        start += skip;
-        let before = if start == 0 {
-            Value::Null
-        } else {
-            page.first().map(|v| v["id"].clone()).unwrap_or_default()
-        };
-        Ok(json!({"runs":page,"before":before}))
+            page.reverse();
+            let mut result = json!({"before":null});
+            if page.len() < end {
+                result["before"] = page[0]["id"].clone();
+            }
+            result["runs"] = Value::Array(page);
+            Ok(result)
+        })
     }
 
     fn snapshot(&self) -> Result<Value> {
@@ -276,19 +355,20 @@ impl Host {
     }
 
     fn refresh(&self) {
-        let session = self.core.status();
-        self.feed
-            .lock()
+        self.feed.lock().unwrap().publish(|feed| {
+            serde_json::to_vec(&json!({
+                "type":"refresh","sessionId":self.core.status()["sessionId"],
+                "seq":feed.seq,"bootId":feed.boot
+            }))
             .unwrap()
-            .publish(json!({"type":"refresh","sessionId":session["sessionId"]}));
+        });
     }
 
     pub async fn command(self: &Arc<Self>, command: Value) -> Result<Value> {
         protocol::validate(&command, "WebCommand")?;
         let session = command["sessionId"].as_str().ok_or_else(invalid)?;
-        let guard = self.file_guard(session).await?;
+        let (guard, status) = self.session_guard(session).await?;
         let op = command["type"].as_str().ok_or_else(invalid)?;
-        let status = self.core.status();
         match op {
             "prompt" => {
                 let (job, replay) = self.admit(&command, &status)?;
@@ -311,10 +391,12 @@ impl Host {
                     feed.stop(Outcome::new("cancelled"));
                     return Ok(json!({"phase":"stopping"}));
                 }
-                if let Some(run) = self.core.runs().iter().find(|r| &r.view["id"] == id) {
-                    return Ok(json!({"phase":run.view["phase"]}));
-                }
-                return Err(Fault::new("NOT_FOUND", "没有这个任务。"));
+                return self.read_runs(|runs| {
+                    runs.iter()
+                        .find(|r| &r.view["id"] == id)
+                        .map(|r| json!({"phase":r.view["phase"]}))
+                        .ok_or_else(|| Fault::new("NOT_FOUND", "没有这个任务。"))
+                });
             }
             "respond_user_input" => return self.respond(&command),
             "switch_session" if command["targetId"] == status["sessionId"] => {
@@ -409,15 +491,20 @@ impl Host {
             receipt: watch::channel(None).0,
             reschedule: Notify::new(),
         });
-        if let Some(old) = self.core.runs().iter().find(|run| run.view["id"] == id) {
-            if old.base != job.base
-                || old.view["text"] != text
-                || !old.view["inputs"].as_array().is_some_and(|list| {
-                    list.iter()
-                        .map(|f| f["id"].as_str().unwrap_or(""))
-                        .eq(job.files.iter().map(String::as_str))
-                })
-            {
+        let replay = self.read_runs(|runs| {
+            let old = runs.iter().find(|run| run.view["id"] == id)?;
+            Some(
+                old.base == job.base
+                    && old.view["text"] == text
+                    && old.view["inputs"].as_array().is_some_and(|list| {
+                        list.iter()
+                            .map(|f| f["id"].as_str().unwrap_or(""))
+                            .eq(job.files.iter().map(String::as_str))
+                    }),
+            )
+        });
+        if let Some(matches) = replay {
+            if !matches {
                 return Err(conflict());
             }
             job.receipt.send_replace(Some(Ok(())));
@@ -607,7 +694,6 @@ impl Host {
         if save.is_err() {
             outcome = failed(Fault::new("STORAGE", "结束状态没有写入。"))
         }
-        let usage = self.core.usage();
         let mut feed = self.feed.lock().unwrap();
         let mut view = feed.active.take().unwrap().view;
         view["phase"] = json!(outcome.phase);
@@ -618,14 +704,10 @@ impl Host {
         if let Some(error) = outcome.failure {
             view["failure"] = json!(error);
         }
+        feed.publish(|feed| feed.run_frame(&job.session, &view, &Value::Null, &self.core.usage()));
         if save.is_err() {
-            feed.unsaved = Some(view.clone())
+            feed.unsaved = Some(view);
         }
-        let mut frame = json!({"type":"run","run":view,"pending":null,"sessionId":job.session});
-        if !usage.is_null() {
-            frame["usage"] = usage;
-        }
-        feed.publish(frame);
         self.idle.notify_one();
     }
 

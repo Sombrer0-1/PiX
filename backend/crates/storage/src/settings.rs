@@ -1,7 +1,7 @@
 use super::{private_dir, regular, storage};
 use agent_api::{Config, Fault, Result};
 use serde_json::{Value, json};
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 
@@ -24,12 +24,12 @@ pub enum Change {
 }
 
 fn read(path: &Path) -> Result<Value> {
-    let file = match regular(path) {
+    let (file, meta) = match regular(path) {
         Ok(file) => file,
         Err(e) if e.code == "NOT_FOUND" => return Ok(json!({})),
         Err(e) => return Err(e),
     };
-    if file.metadata().map_err(storage)?.len() > 16 << 20 {
+    if meta.len() > 16 << 20 {
         return Err(storage("settings"));
     }
     let value: Value = serde_json::from_reader(std::io::BufReader::new(file)).map_err(storage)?;
@@ -49,8 +49,12 @@ fn write(path: &Path, data: &Value) -> Result<()> {
     let dir = path.parent().unwrap();
     private_dir(dir)?;
     let mut tmp = NamedTempFile::new_in(dir).map_err(storage)?;
-    serde_json::to_writer_pretty(&mut tmp, data).map_err(storage)?;
-    tmp.write_all(b"\n").map_err(storage)?;
+    {
+        let mut writer = BufWriter::new(&mut tmp);
+        serde_json::to_writer_pretty(&mut writer, data).map_err(storage)?;
+        writer.write_all(b"\n").map_err(storage)?;
+        writer.flush().map_err(storage)?;
+    }
     tmp.as_file().sync_all().map_err(storage)?;
     tmp.persist(path).map_err(storage)?;
     Ok(())
@@ -121,8 +125,11 @@ fn preferences(settings: &Value, gui: &Value) -> Value {
 
 impl Profile {
     pub fn load(&self) -> Result<Config> {
-        let models = read(&self.dir.join("models.json"))?;
-        let providers = models.get("providers").cloned().unwrap_or(json!({}));
+        let mut models = read(&self.dir.join("models.json"))?;
+        let providers = models
+            .get_mut("providers")
+            .map(Value::take)
+            .unwrap_or_else(|| json!({}));
         if !providers.is_object() {
             return Err(storage("models"));
         }
@@ -158,12 +165,14 @@ impl Profile {
                 write(&self.dir.join("auth.json"), &auth)?;
             }
             Change::Providers(providers) => {
+                drop(config);
                 let path = self.dir.join("models.json");
                 let mut models = read(&path)?;
                 models["providers"] = providers;
                 write(&path, &models)?;
             }
             Change::Preferences(changes) => {
+                drop(config);
                 let settings_path = self.dir.join("settings.json");
                 let gui_path = self.gui.join("pix-settings.json");
                 let mut settings = read(&settings_path)?;

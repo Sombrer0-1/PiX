@@ -15,7 +15,13 @@ fn definition(name: &str, description: &str, properties: Value, required: &[&str
     json!({"name":name,"description":description,"parameters":{"type":"object","properties":properties,"required":required,"additionalProperties":false}})
 }
 
-pub fn definitions(acp: bool) -> Vec<Value> {
+pub fn definitions(acp: bool) -> &'static [Value] {
+    static DEFINITIONS: LazyLock<(Vec<Value>, usize)> = LazyLock::new(build_definitions);
+    let (defs, common) = &*DEFINITIONS;
+    if acp { defs } else { &defs[..*common] }
+}
+
+fn build_definitions() -> (Vec<Value>, usize) {
     let s = json!({"type":"string"});
     let n = json!({"type":"integer","minimum":1});
     let b = json!({"type":"boolean"});
@@ -73,36 +79,35 @@ pub fn definitions(acp: bool) -> Vec<Value> {
             &["questions"],
         ),
     ];
-    if acp {
-        let ranges = json!({"type":"array","items":{"type":"object","properties":{"startId":s,"endId":s,"summary":s,"topic":s},"required":["startId","endId","summary"]}});
-        defs.extend([
-            definition(
-                "compress",
-                "按 acp_status 给出的消息编号将完整的旧轮次替换为摘要。",
-                json!({"topic":s,"content":ranges}),
-                &["topic", "content"],
-            ),
-            definition(
-                "decompress",
-                "恢复摘要对应的原始消息。",
-                json!({"blockId":s,"full":b}),
-                &["blockId"],
-            ),
-            definition(
-                "search_context",
-                "检索原始上下文中的关键词。",
-                json!({"query":s}),
-                &["query"],
-            ),
-            definition(
-                "acp_status",
-                "查看可压缩的旧轮次、消息编号和压缩块。",
-                json!({"scope":s,"view":s}),
-                &[],
-            ),
-        ]);
-    }
-    defs
+    let common = defs.len();
+    let ranges = json!({"type":"array","items":{"type":"object","properties":{"startId":s,"endId":s,"summary":s,"topic":s},"required":["startId","endId","summary"]}});
+    defs.extend([
+        definition(
+            "compress",
+            "按 acp_status 给出的消息编号将完整的旧轮次替换为摘要。",
+            json!({"topic":s,"content":ranges}),
+            &["topic", "content"],
+        ),
+        definition(
+            "decompress",
+            "恢复摘要对应的原始消息。",
+            json!({"blockId":s,"full":b}),
+            &["blockId"],
+        ),
+        definition(
+            "search_context",
+            "检索原始上下文中的关键词。",
+            json!({"query":s}),
+            &["query"],
+        ),
+        definition(
+            "acp_status",
+            "查看可压缩的旧轮次、消息编号和压缩块。",
+            json!({"scope":s,"view":s}),
+            &[],
+        ),
+    ]);
+    (defs, common)
 }
 
 #[derive(Default)]

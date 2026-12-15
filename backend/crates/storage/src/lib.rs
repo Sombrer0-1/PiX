@@ -3,13 +3,22 @@ mod files;
 mod settings;
 
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{Read, Seek, Write};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+#[cfg(windows)]
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use agent_api::{CancellationToken, Config, Fault, PreparedInput, Result, Storage};
+use agent_api::{
+    CancellationToken, Config, Fault, PreparedInput, Result, SessionFile, SessionRevision, Storage,
+};
 use async_trait::async_trait;
 use serde_json::Value;
-use tokio::task::spawn_blocking;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, BufReader},
+    task::spawn_blocking,
+};
 
 pub use files::{UPLOAD_LIMIT, valid_filename};
 pub use settings::Change;
@@ -23,6 +32,36 @@ pub enum ImagePolicy {
 
 const SOFT: u64 = 16 << 20;
 const HARD: u64 = 32 << 20;
+const SMALL_SESSION: u64 = 512 << 10;
+
+enum SessionInput {
+    Buffered(Vec<u8>),
+    Stream(fs::File),
+}
+
+fn session_revision(meta: &fs::Metadata) -> Result<SessionRevision> {
+    #[cfg(unix)]
+    let identity = [
+        meta.dev(),
+        meta.ino(),
+        meta.ctime() as u64,
+        meta.ctime_nsec() as u64,
+    ];
+    #[cfg(windows)]
+    let identity = [
+        meta.creation_time(),
+        u64::from(meta.file_attributes()),
+        0,
+        0,
+    ];
+    #[cfg(not(any(unix, windows)))]
+    let identity = [0; 4];
+    Ok(SessionRevision {
+        modified: meta.modified().map_err(storage)?,
+        len: meta.len(),
+        identity,
+    })
+}
 
 #[async_trait]
 pub trait WebStore: Send + Sync {
@@ -101,7 +140,7 @@ fn options() -> fs::OpenOptions {
     opts
 }
 
-fn regular(path: &Path) -> Result<fs::File> {
+fn regular(path: &Path) -> Result<(fs::File, fs::Metadata)> {
     let meta = fs::symlink_metadata(path).map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
             missing()
@@ -113,10 +152,11 @@ fn regular(path: &Path) -> Result<fs::File> {
         return Err(Fault::new("BAD_FILE", "需要普通文件。"));
     }
     let file = options().read(true).open(path).map_err(storage)?;
-    if !file.metadata().map_err(storage)?.is_file() {
+    let opened = file.metadata().map_err(storage)?;
+    if !opened.is_file() {
         return Err(Fault::new("BAD_FILE", "文件类型已更改。"));
     }
-    Ok(file)
+    Ok((file, opened))
 }
 
 impl Disk {
@@ -189,6 +229,35 @@ impl WebStore for Disk {
 }
 
 impl Disk {
+    async fn session_input(&self, id: &str) -> Result<SessionInput> {
+        segment(id)?;
+        let path = self.sessions.join(format!("{id}.jsonl"));
+        spawn_blocking(move || {
+            check_dir(path.parent().unwrap())?;
+            let (mut file, meta) = regular(&path)?;
+            let len = meta.len();
+            if len > HARD {
+                return Err(storage("session"));
+            }
+            // Finish short sessions on the same worker that opened the file.
+            if len <= SMALL_SESSION {
+                let mut bytes = Vec::with_capacity(len as usize + 1);
+                (&file)
+                    .take(SMALL_SESSION + 1)
+                    .read_to_end(&mut bytes)
+                    .map_err(storage)?;
+                if bytes.len() as u64 <= SMALL_SESSION {
+                    return Ok(SessionInput::Buffered(bytes));
+                }
+                // A concurrent append crossed the threshold. Replay from the same handle.
+                file.rewind().map_err(storage)?;
+            }
+            Ok(SessionInput::Stream(file))
+        })
+        .await
+        .map_err(storage)?
+    }
+
     fn check_session(&self, id: &str) -> Result<()> {
         segment(id)?;
         match fs::symlink_metadata(self.sessions.join(format!("{id}.jsonl"))) {
@@ -202,7 +271,7 @@ impl Disk {
 
 #[async_trait]
 impl Storage for Disk {
-    async fn list(&self) -> Result<Vec<String>> {
+    async fn list(&self) -> Result<Vec<SessionFile>> {
         let dir = self.sessions.clone();
         spawn_blocking(move || {
             check_dir(&dir)?;
@@ -221,50 +290,78 @@ impl Storage for Disk {
                     .and_then(|s| s.to_str())
                     .filter(|s| segment(s).is_ok())
                 {
-                    sessions.push((
-                        item.metadata()
-                            .and_then(|m| m.modified())
-                            .map_err(storage)?,
-                        id.to_owned(),
-                    ));
+                    let meta = item.metadata().map_err(storage)?;
+                    if meta.is_file() {
+                        sessions.push((id.to_owned(), session_revision(&meta)?));
+                    }
                 }
             }
-            sessions.sort_unstable_by(|a, b| b.cmp(a));
-            Ok(sessions.into_iter().map(|(_, s)| s).collect())
+            sessions.sort_unstable_by(|(a, left), (b, right)| {
+                right.modified.cmp(&left.modified).then_with(|| b.cmp(a))
+            });
+            Ok(sessions
+                .into_iter()
+                .map(|(id, revision)| SessionFile {
+                    id,
+                    revision: Some(revision),
+                })
+                .collect())
         })
         .await
         .map_err(storage)?
     }
 
     async fn load(&self, id: &str) -> Result<Vec<Value>> {
-        segment(id)?;
-        let path = self.sessions.join(format!("{id}.jsonl"));
-        spawn_blocking(move || {
-            check_dir(path.parent().unwrap())?;
-            let file = regular(&path)?;
-            if file.metadata().map_err(storage)?.len() > HARD {
-                return Err(storage("session"));
-            }
-            let mut records = vec![];
-            let mut reader = BufReader::new(file);
-            let mut line = Vec::new();
-            while reader.read_until(b'\n', &mut line).map_err(storage)? != 0 {
-                if line.last() != Some(&b'\n') {
-                    return Err(storage("truncated"));
-                }
-                records.push(serde_json::from_slice(&line).map_err(storage)?);
-                line.clear();
-            }
-            if records.is_empty() {
-                return Err(storage("empty"));
-            }
-            Ok(records)
+        let mut records = vec![];
+        self.visit(id, &mut |record| {
+            records.push(record);
+            Ok(())
         })
-        .await
-        .map_err(storage)?
+        .await?;
+        Ok(records)
     }
 
-    async fn append(&self, id: &str, entry: Value) -> Result<()> {
+    async fn visit(
+        &self,
+        id: &str,
+        visit: &mut (dyn FnMut(Value) -> Result<()> + Send),
+    ) -> Result<()> {
+        let mut parse = |line: &str| {
+            if !line.ends_with('\n') {
+                return Err(storage("truncated"));
+            }
+            visit(serde_json::from_str(line).map_err(storage)?)
+        };
+        let file = match self.session_input(id).await? {
+            SessionInput::Buffered(bytes) => {
+                if bytes.is_empty() {
+                    return Err(storage("empty"));
+                }
+                return std::str::from_utf8(&bytes)
+                    .map_err(storage)?
+                    .split_inclusive('\n')
+                    .try_for_each(parse);
+            }
+            SessionInput::Stream(file) => file,
+        };
+        // Bound the read even if another process extends the file after the metadata check.
+        let mut reader =
+            BufReader::with_capacity(128 << 10, tokio::fs::File::from_std(file)).take(HARD + 1);
+        let mut line = String::new();
+        while reader.read_line(&mut line).await.map_err(storage)? != 0 {
+            if reader.limit() == 0 {
+                return Err(storage("session"));
+            }
+            parse(&line)?;
+            line.clear();
+        }
+        if reader.limit() == HARD + 1 {
+            return Err(storage("empty"));
+        }
+        Ok(())
+    }
+
+    async fn append(&self, id: &str, entry: Value) -> Result<Value> {
         segment(id)?;
         let path = self.sessions.join(format!("{id}.jsonl"));
         spawn_blocking(move || {
@@ -287,7 +384,7 @@ impl Storage for Disk {
                 let _ = file.set_len(stat.len());
                 return Err(storage(err));
             }
-            Ok(())
+            Ok(entry)
         })
         .await
         .map_err(storage)?
@@ -304,12 +401,17 @@ impl Storage for Disk {
             .file_name()
             .and_then(|s| s.to_str())
             .ok_or_else(missing)?;
-        let file = tokio::fs::File::from_std(regular(&source)?);
-        let meta = file.metadata().await.map_err(storage)?;
+        let (file, meta) = regular(&source)?;
         if meta.len() > files::PUBLISH_LIMIT {
             return Err(files::large());
         }
-        self.store(session, name, file, Some((&source, meta)), cancel)
-            .await
+        self.store(
+            session,
+            name,
+            tokio::fs::File::from_std(file),
+            Some((&source, meta)),
+            cancel,
+        )
+        .await
     }
 }

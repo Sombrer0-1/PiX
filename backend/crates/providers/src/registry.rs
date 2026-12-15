@@ -1,13 +1,59 @@
-use std::collections::{BTreeMap, HashMap};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, LazyLock};
 
 use agent_api::Config;
+use serde::Deserialize;
 use serde_json::{Value, json};
 
-/// Built from packages/ai/src/models.generated.ts, restricted to the four Web API families.
-/// Read once from the binary. Settings changes only retain models with configured credentials.
-static CATALOG: LazyLock<Vec<Value>> = LazyLock::new(|| {
-    serde_json::from_str(include_str!("models.json")).expect("invalid embedded model catalog")
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CatalogEntry<'a> {
+    #[serde(borrow)]
+    provider: Cow<'a, str>,
+    #[serde(borrow)]
+    id: Cow<'a, str>,
+    #[serde(borrow)]
+    api: Cow<'a, str>,
+    #[serde(borrow)]
+    base_url: Cow<'a, str>,
+}
+
+#[derive(Default)]
+struct Builtins {
+    models: BTreeMap<Cow<'static, str>, &'static str>,
+    urls: BTreeMap<Cow<'static, str>, bool>,
+}
+
+/// Index the embedded JSON in place. Only configured, selected models need full metadata.
+static CATALOG: LazyLock<BTreeMap<Cow<'static, str>, Builtins>> = LazyLock::new(|| {
+    let mut catalog = BTreeMap::new();
+    let mut rest = include_str!("models.json")
+        .trim()
+        .strip_prefix('[')
+        .unwrap()
+        .strip_suffix(']')
+        .unwrap()
+        .trim();
+    while !rest.is_empty() {
+        let mut stream = serde_json::Deserializer::from_str(rest).into_iter::<CatalogEntry>();
+        let row = stream
+            .next()
+            .unwrap()
+            .expect("invalid embedded model catalog");
+        let (raw, tail) = rest.split_at(stream.byte_offset());
+        let builtin = catalog
+            .entry(row.provider)
+            .or_insert_with(Builtins::default);
+        builtin.models.insert(row.id, raw);
+        *builtin.urls.entry(row.base_url).or_default() |=
+            matches!(row.api.as_ref(), "openai-completions" | "openai-responses");
+        if tail.trim_start().is_empty() {
+            break;
+        }
+        rest = tail.trim_start().strip_prefix(',').unwrap().trim_start();
+    }
+    catalog
 });
 pub const LEVELS: [&str; 6] = ["off", "minimal", "low", "medium", "high", "xhigh"];
 
@@ -53,6 +99,16 @@ impl Model {
 pub struct Registry {
     pub available: Vec<Arc<Model>>,
     pub status: Value,
+}
+
+fn credential(config: &Config, provider: &str) -> Option<(String, &'static str)> {
+    if let Some(key) = config.providers[provider]["apiKey"].as_str() {
+        resolve(key).map(|s| (s, "models_json_key"))
+    } else if let Some(key) = config.auth[provider]["key"].as_str() {
+        resolve(key).map(|s| (s, "stored"))
+    } else {
+        env_key(provider).map(|s| (s, "environment"))
+    }
 }
 
 fn env_key(provider: &str) -> Option<String> {
@@ -135,35 +191,75 @@ fn merge(base: &mut Value, patch: &Value) {
     }
 }
 
-fn scoped(model: &Model, pattern: &str) -> bool {
-    let pattern = pattern.trim().to_ascii_lowercase();
-    let pat = pattern
-        .rsplit_once(':')
-        .filter(|(_, l)| LEVELS.contains(l))
-        .map_or(&*pattern, |(id, _)| id);
-    let id = format!("{}/{}", model.provider, model.id).to_ascii_lowercase();
-    let name = model.id.to_ascii_lowercase();
-    match pat.split_once('*') {
-        Some((start, end)) => [&id, &name]
+fn scoped(provider: &str, id: &str, patterns: &[String]) -> bool {
+    let mut full = format!("{provider}/{id}");
+    full.make_ascii_lowercase();
+    let name = &full[provider.len() + 1..];
+    patterns.iter().any(|pat| match pat.split_once('*') {
+        Some((start, end)) => [full.as_str(), name]
             .iter()
             .any(|s| s.starts_with(start) && s.ends_with(end)),
-        None => id == pat || name == pat,
+        None => full == *pat || name == pat,
+    })
+}
+
+fn allowed_url(raw: &str, builtin: Option<&Builtins>, source: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(raw) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return false;
     }
+    source == "models_json_key"
+        || builtin.is_none_or(|b| {
+            b.urls
+                .keys()
+                .any(|s| reqwest::Url::parse(s).is_ok_and(|base| base.origin() == url.origin()))
+        })
 }
 
 impl Registry {
     pub fn builtin_listing_allowed(provider: &str, base_url: &str) -> bool {
         let base_url = base_url.trim_end_matches('/');
-        CATALOG.iter().any(|model| {
-            model["provider"] == provider
-                && matches!(
-                    model["api"].as_str(),
-                    Some("openai-completions" | "openai-responses")
-                )
-                && model["baseUrl"]
-                    .as_str()
-                    .is_some_and(|url| url.trim_end_matches('/') == base_url)
+        CATALOG.get(provider).is_some_and(|builtin| {
+            builtin
+                .urls
+                .iter()
+                .any(|(url, listing)| *listing && url.trim_end_matches('/') == base_url)
         })
+    }
+
+    /// A preference-only change can reuse the registry. Re-resolve credentials
+    /// because environment variables may have changed since the last refresh.
+    pub fn matches_config(&self, current: &Config, next: &Config) -> bool {
+        if current.mock || next.mock {
+            return current.mock == next.mock;
+        }
+        if current.providers != next.providers
+            || current.preferences["enabledModels"] != next.preferences["enabledModels"]
+        {
+            return false;
+        }
+        self.status
+            .as_object()
+            .unwrap()
+            .iter()
+            .all(|(provider, status)| {
+                let Some((key, source)) = credential(next, provider) else {
+                    return status["source"].is_null();
+                };
+                let index = self.available.partition_point(|m| m.provider < *provider);
+                status["source"] == source
+                    && self
+                        .available
+                        .get(index)
+                        .is_none_or(|m| m.provider != *provider || m.key.as_ref() == key)
+            })
     }
 
     pub fn new(config: &Config) -> Self {
@@ -179,54 +275,89 @@ impl Registry {
                 status: json!({"pix-mock":{"provider":"pix-mock","configured":true,"source":"runtime"}}),
             };
         }
-        let mut providers: BTreeMap<&str, HashMap<&str, &Value>> = BTreeMap::new();
-        for model in CATALOG.iter() {
-            providers
-                .entry(model["provider"].as_str().unwrap())
-                .or_default()
-                .insert(model["id"].as_str().unwrap(), model);
-        }
+        let mut providers: BTreeSet<&str> = CATALOG.keys().map(|s| s.as_ref()).collect();
         if let Some(custom) = config.providers.as_object() {
-            for id in custom.keys() {
-                providers.entry(id).or_default();
-            }
+            providers.extend(custom.keys().map(String::as_str));
         }
-        let mut available = vec![];
+        let mut configured = vec![];
         let mut status = json!({});
-        for (provider, builtin) in providers {
-            let custom = &config.providers[provider];
-            let stored = &config.auth[provider]["key"];
-            let credential = if let Some(key) = custom["apiKey"].as_str() {
-                resolve(key).map(|s| (s, "models_json_key"))
-            } else if let Some(key) = stored.as_str() {
-                resolve(key).map(|s| (s, "stored"))
-            } else {
-                env_key(provider).map(|s| (s, "environment"))
-            };
+        for provider in providers {
+            let credential = credential(config, provider);
             status[provider] = json!({"provider":provider,"configured":credential.as_ref().is_some_and(|(_,source)| *source != "environment")});
             let Some((key, source)) = credential else {
                 continue;
             };
             let key: Arc<str> = key.into();
             status[provider]["source"] = json!(source);
-            let mut models: BTreeMap<&str, Value> =
-                builtin.iter().map(|(&id, &m)| (id, m.clone())).collect();
-            for m in models.values_mut() {
-                merge(m, custom);
-            }
+            configured.push((provider, key, source));
+        }
+        let patterns: Vec<_> = config.preferences["enabledModels"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(|s| {
+                let mut pat = s.trim().to_ascii_lowercase();
+                if let Some((id, level)) = pat.rsplit_once(':')
+                    && LEVELS.contains(&level)
+                {
+                    pat.truncate(id.len());
+                }
+                pat
+            })
+            .collect();
+        let mut available = Self::collect(config, &configured, &patterns);
+        if available.is_empty() && !patterns.is_empty() {
+            available = Self::collect(config, &configured, &[]);
+        }
+        Self { available, status }
+    }
+
+    fn collect(
+        config: &Config,
+        configured: &[(&str, Arc<str>, &str)],
+        patterns: &[String],
+    ) -> Vec<Arc<Model>> {
+        let mut available = Vec::new();
+        for &(provider, ref key, source) in configured {
+            let builtin = CATALOG.get(provider);
+            let custom = &config.providers[provider];
+            let mut specs_by_id: BTreeMap<&str, Vec<&Value>> = BTreeMap::new();
             if let Some(specs) = custom["models"].as_array() {
                 for spec in specs {
                     if let Some(id) = spec["id"].as_str().filter(|id| !id.is_empty()) {
-                        let item=models.entry(id).or_insert_with(||{
-                            let mut v=json!({"id":id,"contextWindow":128000,"maxTokens":8192,"input":["text"],"reasoning":false});
-                            merge(&mut v,custom);
-                            v
-                        });
-                        merge(item, spec);
+                        specs_by_id.entry(id).or_default().push(spec);
                     }
                 }
             }
-            for (id, mut metadata) in models {
+            let mut ids: Vec<&str> = builtin
+                .into_iter()
+                .flat_map(|b| b.models.keys().map(|k| k.as_ref()))
+                .collect();
+            if !specs_by_id.is_empty() {
+                ids.extend(specs_by_id.keys().copied());
+                ids.sort_unstable();
+                ids.dedup();
+            }
+            let mut urls = BTreeMap::new();
+            for id in ids {
+                if !patterns.is_empty() && !scoped(provider, id, patterns) {
+                    continue;
+                }
+                let mut metadata = match builtin.and_then(|b| b.models.get(id)) {
+                    Some(raw) => {
+                        serde_json::from_str(raw).expect("invalid embedded model metadata")
+                    }
+                    None => {
+                        json!({"id":id,"contextWindow":128000,"maxTokens":8192,"input":["text"],"reasoning":false})
+                    }
+                };
+                merge(&mut metadata, custom);
+                if let Some(specs) = specs_by_id.get(id) {
+                    for spec in specs {
+                        merge(&mut metadata, spec);
+                    }
+                }
                 merge(&mut metadata, &custom["modelOverrides"][id]);
                 if !matches!(
                     metadata["api"].as_str(),
@@ -239,29 +370,15 @@ impl Registry {
                 ) {
                     continue;
                 }
-                let Some(url) = metadata["baseUrl"]
-                    .as_str()
-                    .and_then(|s| reqwest::Url::parse(s).ok())
-                else {
+                let Some(url) = metadata["baseUrl"].as_str() else {
                     continue;
                 };
-                if !matches!(url.scheme(), "http" | "https")
-                    || !url.username().is_empty()
-                    || url.password().is_some()
-                    || url.query().is_some()
-                    || url.fragment().is_some()
-                {
-                    continue;
-                }
-                if source != "models_json_key"
-                    && !builtin.is_empty()
-                    && !builtin.values().any(|v| {
-                        v["baseUrl"]
-                            .as_str()
-                            .and_then(|s| reqwest::Url::parse(s).ok())
-                            .is_some_and(|base| base.origin() == url.origin())
-                    })
-                {
+                let allowed = urls.get(url).copied().unwrap_or_else(|| {
+                    let allowed = allowed_url(url, builtin, source);
+                    urls.insert(url.to_owned(), allowed);
+                    allowed
+                });
+                if !allowed {
                     continue;
                 }
                 let levels = if metadata["reasoning"] == true {
@@ -285,28 +402,14 @@ impl Registry {
                 }));
             }
         }
-        if let Some(filters) = config.preferences["enabledModels"].as_array() {
-            let scoped: Vec<_> = available
-                .iter()
-                .filter(|m| {
-                    filters
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .any(|p| scoped(m, p))
-                })
-                .cloned()
-                .collect();
-            if !scoped.is_empty() {
-                available = scoped;
-            }
-        }
-        Self { available, status }
+        available
     }
 
     pub fn find(&self, provider: &str, id: &str) -> Option<Arc<Model>> {
-        self.available
-            .iter()
-            .find(|m| m.provider == provider && m.id == id)
-            .cloned()
+        let index = self
+            .available
+            .binary_search_by(|m| (m.provider.as_str(), m.id.as_str()).cmp(&(provider, id)))
+            .ok()?;
+        Some(self.available[index].clone())
     }
 }
