@@ -4,7 +4,7 @@ mod transport;
 use std::{
     env,
     path::PathBuf,
-    process::{ExitCode, Stdio},
+    process::ExitCode,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -14,7 +14,6 @@ use service::Host;
 use storage::Disk;
 use tokio::{
     net::TcpListener,
-    process::Command,
     time::{sleep, timeout},
 };
 
@@ -29,17 +28,6 @@ fn env_path(name: &str) -> Option<PathBuf> {
     env::var_os(name)
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-}
-
-async fn office() -> bool {
-    let probe = Command::new("python")
-        .args(["-I", "-c", "import docx,pptx"])
-        .kill_on_drop(true)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    matches!(timeout(Duration::from_secs(8),probe).await,Ok(Ok(status)) if status.success())
 }
 
 async fn shutdown_signal() {
@@ -109,7 +97,8 @@ async fn run(secret: String) -> Result<()> {
     if !data.is_absolute() || !gui.is_absolute() {
         return Err(bad_config());
     }
-    let disk = Arc::new(Disk::open(data, gui, work, mock, office().await)?);
+    // Web v1 reports availability of native document tools. Rendering is optional.
+    let disk = Arc::new(Disk::open(data, gui, work, mock, true)?);
     let config = Arc::new(disk.config()?);
     let core = agent_core::create(config.clone(), disk.clone()).await?;
     let host = Host::new(core, disk.clone(), config);

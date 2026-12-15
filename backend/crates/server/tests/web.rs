@@ -665,11 +665,109 @@ async fn stop_or_crash_during_approval_never_writes() {
 }
 
 #[tokio::test]
-async fn office_upload_edit_download_reopen() {
+async fn native_office_guides_upload_edit_publish_and_reopen() {
     let s = Server::launch().await;
-    if s.state().await["office"] != "ready" {
-        assert_eq!(s.state().await["office"], "unavailable");
-        eprintln!("Office unavailable. Only the capability check ran.");
+    assert_eq!(s.state().await["office"], "ready");
+    s.queue(vec![
+        tool("load_skill", json!({"name":"docx"})),
+        tool(
+            "office_create",
+            json!({"output":"initial.docx","content":{"paragraphs":["保留首段","旧标题"]}}),
+        ),
+        tool("office_validate", json!({"path":"initial.docx"})),
+        answer("原始文稿已生成"),
+    ]);
+    s.api("/api/command", s.prompt("first", None, vec![]), 202)
+        .await;
+    s.wait("first", "completed").await;
+    let original = fs::read(s.path("work/initial.docx")).unwrap();
+    let upload = s.upload("source.docx", original.clone()).await;
+    let id = upload["id"].as_str().unwrap();
+    let uploaded = s.path(&format!(
+        "profile/rust/web-files/{}/{id}/data.docx",
+        s.session
+    ));
+    s.queue(vec![
+        tool("office_read", json!({"path":uploaded})),
+        tool(
+            "office_edit",
+            json!({"path":uploaded,"output":"updated.docx","operations":[
+                {"action":"replace_text","paragraph":2,"find":"旧标题","replace":"新标题"}
+            ]}),
+        ),
+        tool("publish_file", json!({"path":"updated.docx"})),
+        answer("已交付"),
+    ]);
+    s.api(
+        "/api/command",
+        s.prompt("edit", Some("first"), vec![id]),
+        202,
+    )
+    .await;
+    let state = s.wait("edit", "completed").await;
+    let file = state["runs"][1]["results"][0]["id"].as_str().unwrap();
+    let bytes = s
+        .get(&format!("/api/files/{}/{file}", s.session))
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(fs::read(uploaded).unwrap(), original);
+    assert_ne!(bytes.as_ref(), original);
+    fs::write(s.path("work/downloaded.docx"), bytes).unwrap();
+    s.queue(vec![
+        tool("load_skill", json!({"name":"docx"})),
+        tool("office_read", json!({"path":"downloaded.docx"})),
+        answer("检查完成"),
+    ]);
+    s.api(
+        "/api/command",
+        s.prompt("verify", Some("edit"), vec![]),
+        202,
+    )
+    .await;
+    s.wait("verify", "completed").await;
+    let calls = s.calls.lock().unwrap();
+    let has_tool = |call: &Value, name: &str| {
+        call["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["function"]["name"] == name)
+    };
+    assert!(has_tool(&calls[0], "load_skill"));
+    assert!(!has_tool(&calls[0], "office_create"));
+    assert!(has_tool(&calls[1], "office_create"));
+    assert!(has_tool(&calls[4], "office_read"));
+    assert!(!has_tool(&calls[8], "office_read"));
+    let system = |i: usize| calls[i]["messages"][0]["content"].as_str().unwrap();
+    assert!(system(1).contains("paragraphs"));
+    assert_eq!(system(1), system(4));
+    assert_eq!(system(0), system(8));
+    assert!(!calls[8]["messages"].to_string().contains(system(1)));
+    let result = calls.last().unwrap()["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(result.contains("保留首段") && result.contains("新标题") && !result.contains("旧标题"));
+}
+
+#[tokio::test]
+async fn optional_python_office_upload_edit_download_reopen() {
+    let s = Server::launch().await;
+    if !Command::new("python")
+        .args(["-I", "-c", "import docx,pptx"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        eprintln!("Optional Python comparison unavailable.");
         return;
     }
     fs::write(s.path("work/office.py"), include_bytes!("office.py")).unwrap();

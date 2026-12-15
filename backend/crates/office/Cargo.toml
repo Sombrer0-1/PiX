@@ -1,0 +1,18 @@
+[package]
+name = "office"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+docx-rs = { version = "=0.4.22", default-features = false }
+lopdf = { version = "=0.48.0", default-features = false }
+quick-xml = "=0.41.0"
+roxmltree = "=0.21.1"
+serde.workspace = true
+serde_json.workspace = true
+umya-spreadsheet = "=3.1.1"
+zip = { version = "=8.6.0", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+tempfile.workspace = true

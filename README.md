@@ -35,7 +35,28 @@ npm run build
 
 - `check:web` 检查协议、前后端依赖方向、Rust 各目标及 Vue 类型。`npm test` 运行协议、Rust 工作区和独立网页测试。
 - `npm run build` 依次构建 Rust 和 Vue。也可分别运行 `npm run build:backend` 与 `npm run build:frontend`。输出是 `backend/target/release/pix-backend`（Windows 加 `.exe`）和 `frontend/dist/`。设置了 `CARGO_TARGET_DIR` 时以其指向的目录为准。
-- `cargo test --manifest-path backend/Cargo.toml --workspace --locked` 可独立执行后端测试。端到端测试启动实际二进制和回环模拟模型，使用临时目录。Office 往返测试需在 PATH 中提供 Bash 和带有 [Office 库](deploy/requirements-office.txt) 的 `python`，缺库时仅检查不可用状态。
+- `cargo test --manifest-path backend/Cargo.toml --workspace --locked` 可独立执行后端测试。端到端测试启动实际二进制和回环模拟模型，使用临时目录。原生文档测试无需 Python。若已安装 [Python 文档库](deploy/requirements-office.txt)，还会运行旧脚本的对照测试。
+
+## 文档操作
+
+Word、PowerPoint、Excel 和 PDF 的基础操作内置在 Rust 后端。启动时无需探测 Python，网页的 Office 状态表示基础工具可用。打开文档时，Agent 依据附件扩展名加载对应的[内置指南](backend/crates/office/skills/)。没有附件时，模型可用 `load_skill` 选择格式。指南仅加入当前轮的系统提示，文档正文按数据处理。
+
+| 格式 | 支持的操作 | 边界 |
+| --- | --- | --- |
+| DOCX | 创建段落和标题、按段落读取、精确替换、设置字体 | 编辑已有文件时定位正文段落，保留未改动的部件 |
+| PPTX | 创建标题页和正文页、按页读取、修改文本和字体 | 按演示顺序和文本框编号定位，不能完整设计任意动画和图形 |
+| XLSX | 新建多工作表、按行读取、修改单元格、追加行 | 显式公式对象才写入公式。编辑后清除可能过期的结果缓存 |
+| PDF | 按页提取文字、选页、合并及重排 | 不含 OCR，不直接修改 PDF 正文。加密文件和带表单、签名的拆合任务不支持 |
+
+使用 `office_read` 找到目标，调用 `office_create` 或 `office_edit` 生成新文件。`office_validate` 检查文件结构，视觉排版仍需单独确认。通过 `publish_file` 发布下载副本。只读模式仅开放读取和校验。审批模式写出工作目录需用户同意。原生工具不覆盖已有文件，遇到不支持的格式会说明原因。原有 Bash 工具仍可使用，另行准备 Python 环境后也能执行自定义脚本。
+
+单个文档工具调用输入合计和输出各不超过 32 MiB，浏览器上传仍为每个文件 16 MiB。Office 压缩包最多 2,000 个成员，展开合计最多 64 MiB，拒绝带宏、签名、异常路径和过于复杂的文档。
+
+### 可选的 LibreOffice
+
+需要把 DOCX、PPTX、XLSX 导出为 PDF，或需要在服务器上重新计算工作簿时，安装对应的 LibreOffice 组件和文档使用的字体。`office_render` 按需启动无界面进程，使用独立的临时配置，转换完成后退出。将 XLSX 另存为 XLSX 可请求重算，导出后应核对公式缓存和关键结果。不同排版引擎、字体和公式兼容性可能影响输出，保留原件。含外部关系的文档不送入转换器。
+
+默认查找 PATH 中的 `soffice` 或 `libreoffice`，Windows 也检查常用安装目录。可以用 `PIX_SOFFICE` 指定可执行文件的绝对路径，设为 `off` 可关闭转换。将 `PIX_TEST_LIBREOFFICE=1` 加入测试环境可要求转换测试实际执行。
 
 ## 目录与接口
 
@@ -47,6 +68,7 @@ npm run build
 | [agent-core](backend/crates/agent-core/) | 单 Agent 循环、会话、工具调用、重试、上下文压缩和恢复。 |
 | [providers](backend/crates/providers/) | OpenAI Chat Completions、Responses、Anthropic Messages、Gemini 及其兼容服务。更新内置模型时维护 [models.json](backend/crates/providers/src/models.json)，随二进制编译。 |
 | [tools](backend/crates/tools/) | 文件、命令、交互、执行模式与工具审批。 |
+| [office](backend/crates/office/) | 文档内存读写、OOXML 定点编辑、格式及压缩包校验。文件权限和外部转换由工具层负责。 |
 | [storage](backend/crates/storage/) | 服务端配置、会话日志、附件及下载副本。 |
 | [service](backend/crates/service/) | 命令校验、设置、单任务准入、收据、停止、超时和浏览器事件排序。 |
 | [server](backend/crates/server/) | 进程装配、登录、HTTP、WebSocket、可选静态站点和退出清理。 |
@@ -72,7 +94,7 @@ Rust 首次启动使用空会话，随后将会话与文件写入 Agent 目录�
 ## Linux 部署与回退
 
 1. 在目标 Linux 架构的构建机上编译发布版。把 `pix-backend` 安装至 `/opt/pix-lite/current/backend/pix-backend`，前端产物内容放至 `/opt/pix-lite/web/current`。运行时无需仓库、Rust 工具链或 npm。
-2. 用有独立主目录的 `pix` 账户运行 [systemd 服务](deploy/pix-lite.service)。将 `PIX_WEB_TOKEN`、`PIX_ORIGIN` 等放进受限读取的 `/etc/pix-lite.env`。如需文档操作，把装好 Office 库的虚拟环境 `bin` 路径加入服务的 PATH。配置、资料和虚拟环境都放在发布目录外。
+2. 用有独立主目录的 `pix` 账户运行 [systemd 服务](deploy/pix-lite.service)。将 `PIX_WEB_TOKEN`、`PIX_ORIGIN` 等放进受限读取的 `/etc/pix-lite.env`。配置和用户资料放在发布目录外。使用可选的 LibreOffice 时确保服务账户能执行转换程序。
 3. 使用 [Caddy 回环样例](deploy/Caddyfile.example) 时设 `PIX_ORIGIN=http://127.0.0.1:8080`。同源转发 `/api/*` 和 `/ws`，保留 Host、Origin 与 WebSocket 升级。样例只监听本机。
 4. 切换前停止现有后端并备份配置。保持单一写者。回退时先停止 Rust，再启动旧版，保留 Rust 新资料供后续使用。
 

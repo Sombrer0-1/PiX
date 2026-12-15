@@ -63,7 +63,9 @@ test("the Rust service and engine meet through agent-api in one executable", () 
   assert.deepEqual(edges.service, ["agent-api", "storage"]);
   assert.deepEqual(edges.storage, ["agent-api"]);
   assert.deepEqual(edges["agent-core"], ["agent-api", "providers", "tools"]);
-  for (const lib of ["providers", "tools"]) assert.deepEqual(edges[lib], ["agent-api"]);
+  assert.deepEqual(edges.providers, ["agent-api"]);
+  assert.deepEqual(edges.tools, ["agent-api", "office"]);
+  assert.deepEqual(edges.office, []);
   assert.deepEqual(edges["pix-backend"], ["agent-api", "agent-core", "service", "storage"]);
   const binaries = metadata.packages.flatMap((pkg) => pkg.targets.filter((target) => target.kind.includes("bin")));
   assert.deepEqual(binaries.map((target) => target.name), ["pix-backend"]);

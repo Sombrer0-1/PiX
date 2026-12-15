@@ -6,6 +6,7 @@ publish = false
 
 [dependencies]
 agent-api = { path = "../agent-api" }
+office = { path = "../office" }
 tokio.workspace = true
 tokio-util.workspace = true
 serde_json.workspace = true
@@ -15,12 +16,11 @@ regex.workspace = true
 walkdir.workspace = true
 globset.workspace = true
 base64.workspace = true
+tempfile.workspace = true
+url.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_System_Threading", "Win32_System_JobObjects", "Win32_Security", "Win32_Foundation"] }
-
-[dev-dependencies]
-tempfile.workspace = true

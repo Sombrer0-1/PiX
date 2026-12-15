@@ -7,7 +7,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 
 #[cfg(windows)]
-mod group {
+pub(super) mod group {
     use super::*;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use windows_sys::Win32::System::JobObjects::{
@@ -53,7 +53,7 @@ mod group {
 }
 
 #[cfg(unix)]
-mod group {
+pub(super) mod group {
     use super::*;
     pub struct Group(i32);
     impl Drop for Group {

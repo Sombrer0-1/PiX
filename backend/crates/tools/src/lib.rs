@@ -1,9 +1,11 @@
 //! PiX tools.
 
 mod bash;
+mod documents;
 mod files;
 
 use agent_api::{AgentEvent, CancellationToken, Emit};
+pub use documents::{definitions_for_documents, guide};
 use regex::Regex;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -77,6 +79,12 @@ fn build_definitions() -> (Vec<Value>, usize) {
             "需要用户回答时提出一到三个简短问题。",
             json!({"questions":questions}),
             &["questions"],
+        ),
+        definition(
+            "load_skill",
+            "加载当前任务的文档指南和原生工具。使用格式名，如 docx。",
+            json!({"name":{"type":"string","enum":["docx","pptx","xlsx","pdf"]}}),
+            &["name"],
         ),
     ];
     let common = defs.len();
@@ -253,19 +261,27 @@ impl Execution<'_> {
                 .await
                 .map(|answers| answers.to_string());
         }
-        if self.mode == "read-only" && !matches!(name, "read" | "grep" | "find" | "ls") {
+        if self.mode == "read-only"
+            && !matches!(
+                name,
+                "read" | "grep" | "find" | "ls" | "office_read" | "office_validate"
+            )
+        {
             return Err("只读模式不允许此操作。".into());
         }
-        let path: PathBuf = self.cwd.join(args["path"].as_str().unwrap_or("."));
+        let output = matches!(name, "office_create" | "office_edit" | "office_render");
+        let field = if output { "output" } else { "path" };
+        let path: PathBuf = self.cwd.join(args[field].as_str().unwrap_or("."));
         let command = args["command"].as_str().unwrap_or_default();
-        if matches!(name, "read" | "write" | "edit")
-            && args["path"].as_str().is_none_or(str::is_empty)
+        if (matches!(name, "read" | "write" | "edit") || output)
+            && args[field].as_str().is_none_or(str::is_empty)
         {
             return Err("缺少文件路径".into());
         }
-        if matches!(name, "write" | "edit") {
+        let writes = matches!(name, "write" | "edit") || output;
+        if writes {
             #[cfg(unix)]
-            if let Some(s) = args["path"].as_str()
+            if let Some(s) = args[field].as_str()
                 && (s.starts_with(r"\\")
                     || matches!(
                         s.as_bytes(),
@@ -289,9 +305,10 @@ impl Execution<'_> {
             }
         }
         let reason = match name {
-            "write" | "edit" if self.mode != "unattended" && outside(&path, self.cwd) => Some(
-                format!("要修改工作目录外的文件 {}，允许执行吗？", path.display()),
-            ),
+            _ if writes && self.mode != "unattended" && outside(&path, self.cwd) => Some(format!(
+                "要修改工作目录外的文件 {}，允许执行吗？",
+                path.display()
+            )),
             "bash" if self.mode != "unattended" && RISK.is_match(command) => {
                 Some(format!("此命令可能产生不可逆影响，允许执行吗？\n{command}"))
             }
@@ -315,6 +332,9 @@ impl Execution<'_> {
                 self.cancel,
             )
             .await;
+        }
+        if name.starts_with("office_") {
+            return documents::execute(name, args, self.cwd, self.cancel).await;
         }
         let signal = self.cancel.clone();
         let name = name.to_owned();
